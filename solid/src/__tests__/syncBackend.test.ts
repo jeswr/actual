@@ -548,98 +548,67 @@ describe('SolidSyncBackend — Medium #4: containers are created (in order, each
 // DATA-INTEGRITY round 3 — the roborev High + Medium + the round-2 residual.
 // ===========================================================================
 
-describe('SolidSyncBackend — round-3 High: legacy (bare-content) message bodies read correctly (no abort)', () => {
-  // The round-1 format stored a message as the BARE opaque `content` bytes with the
-  // encrypted flag on the `x-actual-encrypted` RESPONSE header. Round-2 made readMessage
-  // REQUIRE an envelope body, so such a resource decodeEnvelope-FAILS → sync aborts
-  // forever. The legacy read path must fall back to the bare body + header.
+describe('SolidSyncBackend — round-4: a message read is FAIL-CLOSED + envelope-validated (no legacy fallback)', () => {
+  // Round-3 added a LEGACY (bare-content + `x-actual-encrypted` header) read fallback
+  // on a `decodeEnvelope` failure. That was a REGRESSION: a TRUNCATED/CORRUPT canonical
+  // envelope was silently accepted + migrated instead of failing closed, and opaque
+  // bytes that HAPPEN to proto-decode were returned as canonical. The round-1 legacy
+  // format was never deployed (no pod holds it), so the fallback solved a non-problem
+  // and only added corruption-acceptance risk. Round-4 REMOVES it: a decode failure
+  // throws, and a decoded envelope whose timestamp ≠ the path timestamp throws.
 
-  // A high-entropy opaque blob that genuinely FAILS decodeEnvelope (models encrypted
-  // content) — see the wire codec: such bytes hit "varint overflows"/"truncated".
-  const LEGACY_CONTENT = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9a, 0x4c];
+  // A high-entropy opaque blob that genuinely FAILS decodeEnvelope (truncated varint /
+  // truncated length-delimited field) — see the wire codec.
+  const CORRUPT_BODY = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9a, 0x4c];
 
-  it('reads a legacy message (bare content + x-actual-encrypted: true header) without aborting', async () => {
+  it('a CORRUPT/undecodable message body ABORTS the sync (fail-closed) and does NOT rewrite the snapshot', async () => {
     const pod = new FakePod();
     seedContainersAndAcls(pod);
-    const legacyTs = ts('2026-06-21T10:00:00.000Z', 0);
-    const legacyUrl = `${LOG}${encodeURIComponent(legacyTs)}`;
-    // Seed the OLD format: bare content body + the encrypted flag on the response header.
-    pod.seedRawWithHeaders(legacyUrl, new Uint8Array(LEGACY_CONTENT), {
-      'x-actual-encrypted': 'true',
-    });
+    const corruptTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const corruptUrl = `${LOG}${encodeURIComponent(corruptTs)}`;
+    // Seed a body that decodeEnvelope cannot parse (models a truncated/corrupt write).
+    pod.seedRaw(corruptUrl, new Uint8Array(CORRUPT_BODY));
+    // No snapshot exists yet — if the sync (wrongly) completed it would CREATE one.
+    expect(pod.resources.has(SNAP)).toBe(false);
 
-    // A second client syncing from before reads the legacy message back, flag + content intact.
+    const be = backend(pod);
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/corrupt data/);
+    // Fail-closed: the snapshot was NOT written from the partial/corrupt read.
+    expect(pod.resources.has(SNAP)).toBe(false);
+  });
+
+  it('a decodable envelope whose timestamp ≠ the path timestamp ABORTS (fail-closed) and does NOT rewrite the snapshot', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const pathTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const pathUrl = `${LOG}${encodeURIComponent(pathTs)}`;
+    // A WELL-FORMED envelope, but for a DIFFERENT timestamp than the path it sits at —
+    // models a body that "decodes" but is corrupt / not this resource's envelope.
+    const wrongTs = ts('2026-06-21T10:00:00.000Z', 99);
+    pod.seedRaw(pathUrl, encodeEnvelope({ timestamp: wrongTs, isEncrypted: false, content: new Uint8Array([1, 2, 3]) }));
+    expect(pod.resources.has(SNAP)).toBe(false);
+
+    const be = backend(pod);
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/corrupt data/);
+    expect(pod.resources.has(SNAP)).toBe(false);
+  });
+
+  it('a well-formed envelope at the MATCHING path reads correctly (timestamp + content + isEncrypted from the body)', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const goodTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const goodUrl = `${LOG}${encodeURIComponent(goodTs)}`;
+    const content = [9, 8, 7, 6];
+    // The canonical body: a full envelope whose timestamp matches the resource path,
+    // with isEncrypted carried IN the body (never a header).
+    pod.seedRaw(goodUrl, encodeEnvelope({ timestamp: goodTs, isEncrypted: true, content: new Uint8Array(content) }));
+
     const be = backend(pod);
     const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
     expect(newMessages).toHaveLength(1);
-    expect(newMessages[0]!.timestamp).toBe(legacyTs);
-    expect(newMessages[0]!.isEncrypted).toBe(true);
-    expect([...newMessages[0]!.content]).toEqual(LEGACY_CONTENT);
-  });
-
-  it('reads a legacy message with NO x-actual-encrypted header as isEncrypted=false', async () => {
-    const pod = new FakePod();
-    seedContainersAndAcls(pod);
-    const legacyTs = ts('2026-06-21T10:00:00.000Z', 0);
-    const legacyUrl = `${LOG}${encodeURIComponent(legacyTs)}`;
-    pod.seedRawWithHeaders(legacyUrl, new Uint8Array(LEGACY_CONTENT), {}); // no flag header.
-
-    const be = backend(pod);
-    const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
-    expect(newMessages).toHaveLength(1);
-    expect(newMessages[0]!.isEncrypted).toBe(false);
-    expect([...newMessages[0]!.content]).toEqual(LEGACY_CONTENT);
-  });
-
-  it('MIGRATES a legacy message to the envelope format after a successful legacy read (best-effort PUT)', async () => {
-    const pod = new FakePod();
-    seedContainersAndAcls(pod);
-    const legacyTs = ts('2026-06-21T10:00:00.000Z', 0);
-    const legacyUrl = `${LOG}${encodeURIComponent(legacyTs)}`;
-    pod.seedRawWithHeaders(legacyUrl, new Uint8Array(LEGACY_CONTENT), {
-      'x-actual-encrypted': 'true',
-    });
-
-    const be = backend(pod);
-    await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
-
-    // The resource was rewritten as the canonical envelope body — it now decodes
-    // cleanly with the SAME content + flag (the migration preserved them exactly).
-    const migrated = decodeEnvelope(pod.resources.get(legacyUrl)!.body);
-    expect(migrated.isEncrypted).toBe(true);
-    expect([...migrated.content]).toEqual(LEGACY_CONTENT);
-
-    // And a subsequent read takes the (canonical) envelope path with the same result.
-    const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
-    expect(newMessages[0]!.isEncrypted).toBe(true);
-    expect([...newMessages[0]!.content]).toEqual(LEGACY_CONTENT);
-  });
-
-  it('a FAILED migration is non-fatal — the legacy value is still returned (read-only/legacy pod keeps syncing)', async () => {
-    const pod = new FakePod();
-    seedContainersAndAcls(pod);
-    const legacyTs = ts('2026-06-21T10:00:00.000Z', 0);
-    const legacyUrl = `${LOG}${encodeURIComponent(legacyTs)}`;
-    pod.seedRawWithHeaders(legacyUrl, new Uint8Array(LEGACY_CONTENT), {
-      'x-actual-encrypted': 'true',
-    });
-
-    // Fail the migration PUT (the rewrite) but let the GET succeed — the read must
-    // still return the legacy value (migration is best-effort, never fatal).
-    const failingFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
-      const method = (init?.method ?? 'GET').toUpperCase();
-      if (method === 'PUT' && url === legacyUrl) {
-        return Promise.resolve(new Response('migration forbidden', { status: 403 }));
-      }
-      return pod.fetch(input, init);
-    }) as typeof globalThis.fetch;
-
-    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: failingFetch });
-    const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
-    expect(newMessages).toHaveLength(1);
-    expect(newMessages[0]!.isEncrypted).toBe(true);
-    expect([...newMessages[0]!.content]).toEqual(LEGACY_CONTENT);
+    expect(newMessages[0]!.timestamp).toBe(goodTs);
+    expect(newMessages[0]!.isEncrypted).toBe(true); // read from the envelope body.
+    expect([...newMessages[0]!.content]).toEqual(content);
   });
 });
 

@@ -302,19 +302,22 @@ export class SolidSyncBackend {
    * 404 returns undefined (the listing named a resource that no longer exists — a
    * concurrent delete, not an incomplete read).
    *
-   * LEGACY READ COMPATIBILITY (round-3 High): round-1 stored a message as the BARE
-   * opaque `content` bytes with the encrypted flag on the `x-actual-encrypted`
-   * RESPONSE header; round-2 changed the stored body to a serialized envelope. A
-   * resource written by the OLD format does NOT `decodeEnvelope` cleanly, so requiring
-   * the envelope would make `decodeEnvelope` throw → the sync ABORT FOREVER for such a
-   * pod. So: try `decodeEnvelope(bytes)`; on a decode FAILURE, fall back to the LEGACY
-   * format — treat the body as the bare `content` and read `isEncrypted` from the
-   * `x-actual-encrypted` response header. After a successful legacy read, best-effort
-   * MIGRATE the resource to the envelope format (a create-... wait, the resource
-   * already exists, so an UNCONDITIONAL re-PUT of the envelope) so subsequent reads use
-   * the canonical body; the migration is NON-FATAL (a failed rewrite still returns the
-   * value just read). (This fork was never deployed, so real legacy pods are unlikely,
-   * but the abort-forever behaviour must not exist.)
+   * FAIL-CLOSED ON A DECODE FAILURE (round-4): the stored body is ALWAYS the canonical
+   * envelope (the write path stores the full envelope). A `decodeEnvelope` failure
+   * therefore means the body is TRUNCATED/CORRUPT (or the server returned a bad 200),
+   * NOT a different-but-valid format — so we THROW and abort the sync rather than
+   * accept the bytes and rewrite the snapshot from a partial read. There is NO legacy
+   * fallback: the round-1 "bare content + x-actual-encrypted header" format only ever
+   * existed in this fork's round-1, which was NEVER deployed, so no pod holds it — a
+   * fallback would only TURN a corrupt-data failure INTO a silent acceptance.
+   *
+   * ENVELOPE VALIDATION (round-4, closes the proto-decode-by-accident risk): the proto
+   * reader is permissive — opaque bytes that happen to be well-formed proto decode to
+   * an envelope with possibly-empty/wrong fields rather than throwing. The resource
+   * PATH is timestamp-authoritative (it is the dedup key), so we VALIDATE that the
+   * decoded envelope's `timestamp` equals the path timestamp; a mismatch means the body
+   * is corrupt or is not the envelope for this resource → THROW (fail-closed), never
+   * silently use it.
    */
   private async readMessage(timestamp: string): Promise<MessageEnvelope | undefined> {
     const url = `${this.logContainer}${encodeSegment(timestamp)}`;
@@ -339,38 +342,27 @@ export class SolidSyncBackend {
     let decoded: MessageEnvelope;
     try {
       decoded = decodeEnvelope(bytes);
-    } catch {
-      // LEGACY format (round-1): bare content body + `x-actual-encrypted` header.
-      const isEncrypted = (res.headers.get('x-actual-encrypted') ?? '').toLowerCase() === 'true';
-      const legacy: MessageEnvelope = { timestamp, isEncrypted, content: bytes };
-      // Best-effort migrate the resource to the envelope format (non-fatal).
-      await this.migrateLegacyMessage(url, legacy);
-      return legacy;
+    } catch (cause) {
+      // A decode failure means the body is TRUNCATED/CORRUPT — fail-closed (abort the
+      // sync without rewriting the snapshot), never accept it. No legacy fallback.
+      throw new Error(
+        `SolidSyncBackend: refusing to sync from corrupt data — message ${url} did not ` +
+          `decode as a valid envelope: ${describeError(cause)}`,
+        { cause },
+      );
+    }
+    // Validate the body against the timestamp-authoritative path. A permissive proto
+    // reader can decode opaque bytes to an envelope with the wrong/empty timestamp;
+    // a mismatch means the body is corrupt or not this resource's envelope → throw.
+    if (decoded.timestamp !== timestamp) {
+      throw new Error(
+        `SolidSyncBackend: refusing to sync from corrupt data — message ${url} decoded ` +
+          `with timestamp "${decoded.timestamp}" but the resource path is "${timestamp}".`,
+      );
     }
     // The resource path is authoritative for the timestamp (it is the dedup key);
-    // carry isEncrypted + content from the decoded envelope body.
+    // carry isEncrypted + content from the (now-validated) decoded envelope body.
     return { timestamp, isEncrypted: decoded.isEncrypted, content: decoded.content };
-  }
-
-  /**
-   * Best-effort migrate a legacy (bare-content) message resource to the canonical
-   * envelope body so subsequent reads decode cleanly. The resource ALREADY exists,
-   * so this is an UNCONDITIONAL overwrite-with-the-same-logical-message PUT (no
-   * `If-None-Match`) of the envelope — content + flag are unchanged, only the
-   * encoding. NON-FATAL: a failed migration (network/permission) is swallowed; the
-   * value read from the legacy body is still returned, so a read-only/legacy pod
-   * keeps syncing. We never throw from here (a migration failure must not abort sync).
-   */
-  private async migrateLegacyMessage(url: string, env: MessageEnvelope): Promise<void> {
-    try {
-      await this.fetchFn(url, {
-        method: 'PUT',
-        headers: { 'content-type': OCTET },
-        body: encodeEnvelope(env).slice(),
-      });
-    } catch {
-      // Migration is best-effort — swallow so a legacy read still succeeds.
-    }
   }
 
   /**

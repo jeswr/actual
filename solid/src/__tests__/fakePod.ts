@@ -66,24 +66,9 @@ export class FakePod {
     });
   }
 
-  /** Directly insert a raw message resource (bypasses the backend) — for the concurrent-append race. */
+  /** Directly insert a raw message resource (bypasses the backend) — for the concurrent-append race + corrupt-body tests. */
   seedRaw(url: string, body: Uint8Array, contentType = 'application/octet-stream'): void {
     this.resources.set(url, { body, contentType, headers: {}, version: 1 });
-  }
-
-  /**
-   * Directly insert a raw resource WITH response headers — used to seed a LEGACY
-   * (round-1 format) message: bare opaque `content` bytes + an `x-actual-encrypted`
-   * RESPONSE header (echoed on GET). The headers are echoed on read regardless of
-   * `persistCustomHeaders` (this models a server that DID persist the round-1 header).
-   */
-  seedRawWithHeaders(
-    url: string,
-    body: Uint8Array,
-    headers: Record<string, string>,
-    contentType = 'application/octet-stream',
-  ): void {
-    this.resources.set(url, { body, contentType, headers, version: 1 });
   }
 
   get fetch(): typeof globalThis.fetch {
