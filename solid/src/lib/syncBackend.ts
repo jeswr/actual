@@ -29,9 +29,10 @@
 // projection — projection.ts — is a SEPARATE, read-only view derived from the
 // client's local DB, NOT from these opaque bytes.)
 //
-// Owner-private + fail-closed: the sync container and the snapshot resource are
-// secured with an owner-only WAC ACL BEFORE any message is written (see
-// `ensureContainerAcl`). Financial data is never world-readable, even momentarily.
+// Owner-private + fail-closed: every container on the sync path is CREATED and
+// secured with an owner-only WAC ACL (parent before child) BEFORE any message is
+// written (see `ensureContainersAndAcl`). Financial data is never world-readable,
+// even momentarily.
 
 import { parseRdf } from '@jeswr/fetch-rdf';
 import { DataFactory } from 'n3';
@@ -39,7 +40,9 @@ import { DataFactory } from 'n3';
 import { ownerOnlyAcl, ownerOnlyContainerAcl } from './acl.js';
 import * as merkle from './merkle.js';
 import {
+  decodeEnvelope,
   decodeSyncRequest,
+  encodeEnvelope,
   encodeSyncResponse,
   type MessageEnvelope,
   type SyncRequest,
@@ -81,6 +84,12 @@ function encodeSegment(timestamp: string): string {
 
 function decodeSegment(segment: string): string {
   return decodeURIComponent(segment);
+}
+
+/** Render an unknown thrown value for an error message (kept off the hot path). */
+function describeError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
 }
 
 export class SolidSyncBackend {
@@ -142,40 +151,57 @@ export class SolidSyncBackend {
    * The core sync algorithm, mirroring sync-simple.js `sync()`:
    *   1. read the messages already in the pod with `timestamp > since` (to RETURN);
    *   2. append the incoming messages (create-only, dedup by timestamp);
-   *   3. recompute + persist the merkle trie over ALL stored timestamps.
+   *   3. RE-LIST the log (so the snapshot reflects any CONCURRENT appends by other
+   *      clients), then recompute + persist the merkle trie over ALL stored
+   *      timestamps.
    * Returns `{ trie, newMessages }` — newMessages are what the CLIENT is missing.
    *
    * Ordering matters and matches upstream: the read of `newMessages` is taken
    * BEFORE the incoming append, so a client never gets back the very messages it
    * just pushed (they are <= the client's own clock, and `> since` excludes them by
    * construction since the client's `since` is at/after them).
+   *
+   * DATA-INTEGRITY (High #2): a partial/failed READ (a listing error, a per-message
+   * read error, an RDF/body parse error) THROWS and ABORTS the whole sync WITHOUT
+   * rewriting the snapshot. It must never collapse to an empty/incomplete view and
+   * overwrite the merkle snapshot — that would tell other clients the pod holds
+   * FEWER messages than it does (silent CRDT data loss). Only a genuine 404 (the log
+   * truly absent) is an empty log.
    */
   async syncBatch(
     incoming: MessageEnvelope[],
     since: string,
   ): Promise<{ trie: merkle.TrieNode; newMessages: MessageEnvelope[] }> {
-    // 0. Fail-closed: the sync home + log container must be owner-private first.
-    await this.ensureContainerAcl();
+    // 0. Fail-closed: the sync home + log container must exist + be owner-private first.
+    await this.ensureContainersAndAcl();
 
     // 1. The messages the client is missing: stored messages with timestamp > since.
+    //    A failure here THROWS (does NOT degrade to "empty") so we never write a
+    //    snapshot from an incomplete read.
     const stored = await this.listLogTimestamps();
     const missingTimestamps = stored.filter(ts => ts > since).sort();
     const newMessages: MessageEnvelope[] = [];
     for (const ts of missingTimestamps) {
+      // A non-404 read failure throws (data loss guard); a real 404 is undefined
+      // (the resource was concurrently removed) and is simply skipped — the listing
+      // said it existed but it does not, which is not an incomplete-read collapse.
       const env = await this.readMessage(ts);
       if (env) newMessages.push(env);
     }
 
     // 2. Append the incoming messages (create-only — append-only dedup).
-    const allTimestamps = new Set(stored);
     for (const env of incoming) {
-      const created = await this.appendMessage(env);
-      if (created) allTimestamps.add(env.timestamp);
+      await this.appendMessage(env);
     }
 
-    // 3. Recompute the merkle trie over EVERY stored timestamp (post-append) and
-    //    persist it as the snapshot. Pruned exactly as upstream (prune to 2).
-    const trie = merkle.prune(merkle.build([...allTimestamps].sort()));
+    // 3. RE-LIST after all appends complete + before computing the trie, so the
+    //    snapshot reflects ALL resources currently in the log — including any
+    //    appended CONCURRENTLY by another client between step 1's listing and now
+    //    (High #3). Computing the trie from step-1's stale listing + only this
+    //    request's writes would omit those concurrent messages and persist a
+    //    snapshot that matches a client's INCOMPLETE local state → missed messages.
+    const finalTimestamps = await this.listLogTimestamps();
+    const trie = merkle.prune(merkle.build([...new Set(finalTimestamps)].sort()));
     await this.writeSnapshot(trie);
 
     return { trie, newMessages };
@@ -185,7 +211,13 @@ export class SolidSyncBackend {
   // Pod I/O
   // --------------------------------------------------------------------------
 
-  /** List the HLC timestamps of the stored message resources (the log container's members). */
+  /**
+   * List the HLC timestamps of the stored message resources (the log container's
+   * members). FAIL-LOUD (High #2): a fetch/network error, a non-OK non-404 response,
+   * or an RDF parse failure THROWS so the caller aborts the sync without rewriting
+   * the snapshot from an incomplete view. ONLY a genuine 404 (the log truly absent)
+   * is an empty log.
+   */
   private async listLogTimestamps(): Promise<string[]> {
     let res: Response;
     try {
@@ -193,14 +225,19 @@ export class SolidSyncBackend {
         method: 'GET',
         headers: { accept: TURTLE },
       });
-    } catch {
-      return [];
+    } catch (cause) {
+      // A transport-level failure must NOT collapse to "empty log" — abort.
+      throw new Error(
+        `SolidSyncBackend: refusing to sync from an incomplete view — failed to ` +
+          `fetch the log container ${this.logContainer}: ${describeError(cause)}`,
+        { cause },
+      );
     }
     if (res.status === 404) return []; // no log yet → empty.
     if (!res.ok) {
       throw new Error(
-        `SolidSyncBackend: failed to list log container ${this.logContainer} ` +
-          `(${res.status} ${res.statusText})`,
+        `SolidSyncBackend: refusing to sync from an incomplete view — failed to list ` +
+          `log container ${this.logContainer} (${res.status} ${res.statusText})`,
       );
     }
     const body = await res.text();
@@ -210,15 +247,20 @@ export class SolidSyncBackend {
   /**
    * Parse the `ldp:contains` member IRIs from a Turtle container listing and map
    * each back to its HLC timestamp. Parses via `@jeswr/fetch-rdf`'s `parseRdf` (the
-   * suite parse seam — never a regex over RDF). Falls back to nothing on a parse
-   * failure (treated as empty).
+   * suite parse seam — never a regex over RDF). A parse failure THROWS (High #2): a
+   * malformed/truncated listing must NOT be read as an empty log, or the snapshot
+   * would be rewritten omitting every existing message (silent CRDT data loss).
    */
   private async parseContainmentTimestamps(turtle: string): Promise<string[]> {
     let dataset;
     try {
       dataset = await parseRdf(turtle, TURTLE, { baseIRI: this.logContainer });
-    } catch {
-      return [];
+    } catch (cause) {
+      throw new Error(
+        `SolidSyncBackend: refusing to sync from an incomplete view — failed to ` +
+          `parse the log container listing for ${this.logContainer}: ${describeError(cause)}`,
+        { cause },
+      );
     }
     const timestamps: string[] = [];
     for (const q of dataset.match(null, namedNode(LDP_CONTAINS), null)) {
@@ -237,24 +279,54 @@ export class SolidSyncBackend {
     return timestamps;
   }
 
-  /** Read one stored message resource back into a MessageEnvelope (opaque content). */
+  /**
+   * Read one stored message resource back into a MessageEnvelope.
+   *
+   * High #1: the resource BODY is the full proto `MessageEnvelope` (timestamp +
+   * isEncrypted + opaque content), so the `isEncrypted` flag survives a round-trip
+   * through a GENERIC Solid/LDP server that does NOT persist custom request headers.
+   * We parse it back from the body via `decodeEnvelope` and NEVER read any custom
+   * header. (The stored timestamp is authoritative — keyed by the resource path —
+   * so we keep `timestamp` from the path, not the decoded body.)
+   *
+   * High #2: a fetch/network error, a non-OK non-404 response, or a body-decode
+   * failure THROWS so the sync aborts without rewriting the snapshot from a
+   * partial/incorrect read. A genuine 404 returns undefined (the listing named a
+   * resource that no longer exists — a concurrent delete, not an incomplete read).
+   */
   private async readMessage(timestamp: string): Promise<MessageEnvelope | undefined> {
     const url = `${this.logContainer}${encodeSegment(timestamp)}`;
     let res: Response;
     try {
       res = await this.fetchFn(url, { method: 'GET', headers: { accept: OCTET } });
-    } catch {
-      return undefined;
+    } catch (cause) {
+      throw new Error(
+        `SolidSyncBackend: refusing to sync from an incomplete view — failed to ` +
+          `fetch message ${url}: ${describeError(cause)}`,
+        { cause },
+      );
     }
     if (res.status === 404) return undefined;
     if (!res.ok) {
       throw new Error(
-        `SolidSyncBackend: failed to read message ${url} (${res.status} ${res.statusText})`,
+        `SolidSyncBackend: refusing to sync from an incomplete view — failed to read ` +
+          `message ${url} (${res.status} ${res.statusText})`,
       );
     }
-    const content = new Uint8Array(await res.arrayBuffer());
-    const isEncrypted = res.headers.get('x-actual-encrypted') === '1';
-    return { timestamp, isEncrypted, content };
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    let decoded: MessageEnvelope;
+    try {
+      decoded = decodeEnvelope(bytes);
+    } catch (cause) {
+      throw new Error(
+        `SolidSyncBackend: refusing to sync from an incomplete view — failed to ` +
+          `decode the message envelope at ${url}: ${describeError(cause)}`,
+        { cause },
+      );
+    }
+    // The resource path is authoritative for the timestamp (it is the dedup key);
+    // carry isEncrypted + content from the decoded envelope body.
+    return { timestamp, isEncrypted: decoded.isEncrypted, content: decoded.content };
   }
 
   /**
@@ -263,8 +335,14 @@ export class SolidSyncBackend {
    * append-only/`INSERT OR IGNORE` no-op). FAIL-CLOSED: any non-2xx that is NOT the
    * expected "already exists" (412) throws — we never silently drop a mutation.
    *
-   * The opaque content is stored as `application/octet-stream`; the `isEncrypted`
-   * flag rides on a custom header so the round-trip preserves the envelope exactly.
+   * High #1: the RESOURCE BODY is the full proto `MessageEnvelope` (timestamp +
+   * isEncrypted + opaque content), NOT just the bare content with the flag on a
+   * custom header. Generic Solid/LDP servers do NOT persist arbitrary request
+   * headers as resource metadata, so a header-carried `isEncrypted` would be LOST
+   * on round-trip and an encrypted message would read back as `isEncrypted=false`,
+   * breaking Actual's decoder. Persisting the flag IN the body makes the round-trip
+   * exact on any compliant server. The message `content` stays opaque (the proto
+   * carries it as bytes; we never decode it).
    */
   private async appendMessage(env: MessageEnvelope): Promise<boolean> {
     const url = `${this.logContainer}${encodeSegment(env.timestamp)}`;
@@ -273,10 +351,10 @@ export class SolidSyncBackend {
       headers: {
         'content-type': OCTET,
         'if-none-match': '*',
-        'x-actual-encrypted': env.isEncrypted ? '1' : '0',
       },
-      // A copy so the caller's buffer is never aliased by the fetch impl.
-      body: env.content.slice(),
+      // The serialized envelope (timestamp + isEncrypted + opaque content) is the
+      // body — so isEncrypted survives without relying on any custom header.
+      body: encodeEnvelope(env).slice(),
     });
     if (res.ok) {
       // The resource INHERITS the log container's owner-only `acl:default`, but we
@@ -312,13 +390,22 @@ export class SolidSyncBackend {
   }
 
   // --------------------------------------------------------------------------
-  // Fail-closed owner-only ACL establishment (the proven Linkding/Elk pattern)
+  // Fail-closed container creation + owner-only ACL establishment
+  // (the proven Linkding/Elk pattern, extended to CREATE the containers — Medium #4)
   // --------------------------------------------------------------------------
 
-  /** Establish the sync home + log container owner-only ACLs once (memoised, fail-closed). */
-  async ensureContainerAcl(): Promise<void> {
+  /**
+   * Ensure every container on the sync path EXISTS and is owner-private, once
+   * (memoised, fail-closed). Medium #4: a generic Solid/LDP server requires a
+   * resource's parent containers to exist before it accepts a child write, so the
+   * FIRST sync to an EMPTY pod must create `actual-sync/` → `{fileId}/` → `log/`
+   * explicitly. Each container is created THEN ACL-secured, parent before child, so
+   * a child container created inside an already-owner-private parent inherits
+   * owner-only access during its own create→acl window — never world-readable.
+   */
+  async ensureContainersAndAcl(): Promise<void> {
     if (!this.aclReady) {
-      this.aclReady = this.establishContainerAcls().catch(err => {
+      this.aclReady = this.establishContainers().catch(err => {
         this.aclReady = undefined; // don't cache a transient failure.
         throw err;
       });
@@ -326,11 +413,54 @@ export class SolidSyncBackend {
     return this.aclReady;
   }
 
-  private async establishContainerAcls(): Promise<void> {
-    // Secure every container on the path so no level is ever world-readable.
-    await this.establishContainerAcl(this.home);
-    await this.establishContainerAcl(this.fileContainer);
-    await this.establishContainerAcl(this.logContainer);
+  private async establishContainers(): Promise<void> {
+    // Parent → child: create each container, then secure its owner-only ACL, before
+    // any private content (or child container) is created inside it.
+    for (const containerUrl of [this.home, this.fileContainer, this.logContainer]) {
+      await this.createContainer(containerUrl);
+      await this.establishContainerAcl(containerUrl);
+    }
+  }
+
+  /**
+   * Create an LDP container (idempotent) — Medium #4. If it already exists (a GET
+   * succeeds) it is left untouched; otherwise it is created with a PUT carrying the
+   * `Link: rel=type ldp:BasicContainer` typing header. A non-2xx, non-"already
+   * exists" outcome FAILS CLOSED (throws) — we never write private content into a
+   * container we could not create.
+   */
+  private async createContainer(containerUrl: string): Promise<void> {
+    // Already present? Leave it (idempotent — and avoids clobbering members).
+    let head: Response;
+    try {
+      head = await this.fetchFn(containerUrl, { method: 'GET', headers: { accept: TURTLE } });
+    } catch (cause) {
+      throw new Error(
+        `SolidSyncBackend: refusing to store financial sync data — could not probe ` +
+          `container ${containerUrl}: ${describeError(cause)}`,
+        { cause },
+      );
+    }
+    if (head.ok) return;
+    if (head.status !== 404) {
+      throw new Error(
+        `SolidSyncBackend: refusing to store financial sync data — could not probe ` +
+          `container ${containerUrl} (${head.status} ${head.statusText}).`,
+      );
+    }
+    const res = await this.fetchFn(containerUrl, {
+      method: 'PUT',
+      headers: {
+        'content-type': TURTLE,
+        link: '<http://www.w3.org/ns/ldp#BasicContainer>; rel="type"',
+      },
+      body: '',
+    });
+    if (res.ok) return;
+    throw new Error(
+      `SolidSyncBackend: refusing to store financial sync data — could not create ` +
+        `container ${containerUrl} (${res.status} ${res.statusText}).`,
+    );
   }
 
   private async establishContainerAcl(containerUrl: string): Promise<void> {

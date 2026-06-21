@@ -9,7 +9,13 @@ import { DataFactory } from 'n3';
 import { describe, expect, it } from 'vitest';
 import * as merkle from '../lib/merkle.js';
 import { SolidSyncBackend, SYNC_SPEC_VERSION } from '../lib/syncBackend.js';
-import { encodeSyncRequest, type MessageEnvelope, type SyncRequest } from '../lib/wire.js';
+import {
+  decodeEnvelope,
+  encodeEnvelope,
+  encodeSyncRequest,
+  type MessageEnvelope,
+  type SyncRequest,
+} from '../lib/wire.js';
 import { FakePod } from './fakePod.js';
 
 const { namedNode } = DataFactory;
@@ -52,15 +58,20 @@ describe('SolidSyncBackend — construction guards', () => {
 });
 
 describe('SolidSyncBackend — CRDT batch round-trip + since window', () => {
-  it('appends incoming messages to the pod log (opaque content preserved byte-for-byte)', async () => {
+  it('appends incoming messages to the pod log (opaque content preserved byte-for-byte, in the envelope body)', async () => {
     const pod = new FakePod();
     const be = backend(pod);
     const m = env(ts('2026-06-21T10:00:00.000Z', 0), [9, 8, 7, 255, 0]);
     await be.syncBatch([m], ts('2026-06-21T09:00:00.000Z'));
 
+    // High #1: the stored RESOURCE BODY is the full proto envelope (not bare
+    // content), so the opaque content + flag round-trip through a generic LDP
+    // server. Decode the body and confirm the content is preserved byte-for-byte.
     const stored = pod.resources.get(`${LOG}${encodeURIComponent(m.timestamp)}`);
     expect(stored).toBeDefined();
-    expect([...stored!.body]).toEqual([9, 8, 7, 255, 0]);
+    const decoded = decodeEnvelope(stored!.body);
+    expect([...decoded.content]).toEqual([9, 8, 7, 255, 0]);
+    expect(decoded.isEncrypted).toBe(false);
   });
 
   it('persists the isEncrypted flag across the round trip', async () => {
@@ -118,7 +129,9 @@ describe('SolidSyncBackend — append-only dedup', () => {
     const tamper = env(m.timestamp, [9, 9, 9]);
     await be.syncBatch([tamper], ts('2026-06-21T09:30:00.000Z'));
     const stored = pod.resources.get(`${LOG}${encodeURIComponent(m.timestamp)}`);
-    expect([...stored!.body]).toEqual([1, 1, 1]); // original preserved.
+    // The stored body is the original envelope — decode it and confirm the original
+    // content survived (the re-push was a create-only no-op, not an overwrite).
+    expect([...decodeEnvelope(stored!.body).content]).toEqual([1, 1, 1]); // original preserved.
   });
 });
 
@@ -269,11 +282,283 @@ describe('SolidSyncBackend — fail-closed owner-only ACL', () => {
   });
 });
 
+// ===========================================================================
+// DATA-INTEGRITY round 2 — the four roborev findings.
+// ===========================================================================
+
+describe('SolidSyncBackend — High #1: isEncrypted survives a generic header-dropping server', () => {
+  it('round-trips isEncrypted=true with NO reliance on a custom request header (envelope-in-body)', async () => {
+    // The DEFAULT FakePod models a generic Solid/LDP server that does NOT persist
+    // arbitrary custom request headers as resource metadata.
+    const pod = new FakePod();
+    expect(pod).toBeDefined();
+    const writer = backend(pod);
+    const enc = env(ts('2026-06-21T10:00:00.000Z', 0), [0xde, 0xad, 0xbe, 0xef], true);
+    await writer.syncBatch([enc], ts('2026-06-21T09:00:00.000Z'));
+
+    // The stored resource carries NO x-actual-encrypted header (the server dropped
+    // it) — proving the flag CANNOT have ridden on a header.
+    const stored = pod.resources.get(`${LOG}${encodeURIComponent(enc.timestamp)}`)!;
+    expect(stored.headers['x-actual-encrypted']).toBeUndefined();
+    // Yet the flag is recoverable from the BODY (the proto envelope).
+    expect(decodeEnvelope(stored.body).isEncrypted).toBe(true);
+
+    // And a FRESH backend (no in-memory state) reads it back with the flag intact.
+    const reader = backend(pod);
+    const { newMessages } = await reader.syncBatch([], ts('2026-06-21T09:30:00.000Z'));
+    expect(newMessages).toHaveLength(1);
+    expect(newMessages[0]!.isEncrypted).toBe(true);
+    expect([...newMessages[0]!.content]).toEqual([0xde, 0xad, 0xbe, 0xef]);
+  });
+
+  it('round-trips isEncrypted=false the same way (the flag is always the body, never a header)', async () => {
+    const pod = new FakePod();
+    const writer = backend(pod);
+    const plain = env(ts('2026-06-21T10:00:00.000Z', 0), [1, 2, 3], false);
+    await writer.syncBatch([plain], ts('2026-06-21T09:00:00.000Z'));
+    const reader = backend(pod);
+    const { newMessages } = await reader.syncBatch([], ts('2026-06-21T09:30:00.000Z'));
+    expect(newMessages[0]!.isEncrypted).toBe(false);
+  });
+});
+
+describe('SolidSyncBackend — High #2: a partial/failed read ABORTS, never collapses to empty', () => {
+  it('a listing fetch (network) error ABORTS the sync and does NOT rewrite the snapshot', async () => {
+    // Seed a pre-existing snapshot we can assert is untouched, plus the containers
+    // + valid owner-only ACLs so establishment passes and we isolate the listing.
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const ORIGINAL_SNAPSHOT = '{"hash":424242}';
+    pod.seed(SNAP, ORIGINAL_SNAPSHOT, 'application/json');
+
+    // Throw on the step-1 listing GET of the log container (the 2nd GET on it: the
+    // 1st is createContainer's existence-probe, which succeeds since the container is
+    // seeded). A transport failure must NOT become "empty".
+    let logGets = 0;
+    const failingFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && url === LOG) {
+        logGets += 1;
+        if (logGets === 2) throw new TypeError('network error listing the log');
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: failingFetch });
+    await expect(
+      be.syncBatch([env(ts('2026-06-21T10:00:00.000Z', 0), [1])], ts('2026-06-21T09:00:00.000Z')),
+    ).rejects.toThrow(/incomplete view/);
+    // The snapshot was NOT overwritten with an empty/partial view.
+    expect(new TextDecoder().decode(pod.resources.get(SNAP)!.body)).toBe(ORIGINAL_SNAPSHOT);
+  });
+
+  it('a non-OK (non-404) listing response ABORTS and does NOT rewrite the snapshot', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const ORIGINAL_SNAPSHOT = '{"hash":99}';
+    pod.seed(SNAP, ORIGINAL_SNAPSHOT, 'application/json');
+
+    let logGets = 0;
+    const failingFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && url === LOG) {
+        logGets += 1;
+        // The 2nd log GET is the step-1 listing (the 1st is createContainer's probe).
+        if (logGets === 2) return Promise.resolve(new Response('boom', { status: 503 }));
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: failingFetch });
+    await expect(
+      be.syncBatch([], ts('2026-06-21T09:00:00.000Z')),
+    ).rejects.toThrow(/incomplete view/);
+    expect(new TextDecoder().decode(pod.resources.get(SNAP)!.body)).toBe(ORIGINAL_SNAPSHOT);
+  });
+
+  it('a malformed (unparseable) listing body ABORTS, never reads as an empty log', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const ORIGINAL_SNAPSHOT = '{"hash":7}';
+    pod.seed(SNAP, ORIGINAL_SNAPSHOT, 'application/json');
+
+    let logGets = 0;
+    const failingFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && url === LOG) {
+        logGets += 1;
+        // The 2nd log GET is the step-1 listing (the 1st is createContainer's probe).
+        if (logGets === 2) {
+          // Not valid Turtle — parseRdf must reject, and we must NOT treat it as empty.
+          return Promise.resolve(
+            new Response('<<< this is not turtle at all @@@', {
+              status: 200,
+              headers: { 'content-type': 'text/turtle' },
+            }),
+          );
+        }
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: failingFetch });
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/incomplete view/);
+    expect(new TextDecoder().decode(pod.resources.get(SNAP)!.body)).toBe(ORIGINAL_SNAPSHOT);
+  });
+
+  it('a per-message read 5xx ABORTS the sync (a stored message is never dropped from the returned set)', async () => {
+    const pod = new FakePod();
+    const be = backend(pod);
+    // Seed a message via a first sync, then a second client reads it back.
+    const m = env(ts('2026-06-21T10:00:00.000Z', 0), [5, 5]);
+    await be.syncBatch([m], ts('2026-06-21T09:00:00.000Z'));
+
+    // Now fail the GET of that stored message resource with a 5xx.
+    const msgUrl = `${LOG}${encodeURIComponent(m.timestamp)}`;
+    const failingPod = new FakePod({ failGet: { [msgUrl]: 502 } });
+    // Carry over the already-stored state (containers, acls, the message, snapshot).
+    for (const [k, v] of pod.resources) failingPod.resources.set(k, v);
+    const reader = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: failingPod.fetch });
+    await expect(reader.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/incomplete view/);
+  });
+
+  it('a GENUINE 404 listing is a legitimately empty log (no throw)', async () => {
+    // An empty pod: no containers, no log. The backend creates the containers, then
+    // the listing of the freshly-created (empty) log returns members = [] (a 200 with
+    // no ldp:contains), which is a legitimately empty log — NOT an error.
+    const pod = new FakePod();
+    const be = backend(pod);
+    const { trie, newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
+    expect(newMessages).toEqual([]);
+    expect(trie).toBeDefined(); // an empty trie, written without throwing.
+  });
+
+  it('a missing-container (404) probe before creation does not throw (empty-pod first sync)', async () => {
+    // Belt-and-braces: confirm the 404 on the log container during createContainer's
+    // probe is handled as "create it", not as a fatal error.
+    const pod = new FakePod();
+    const be = backend(pod);
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).resolves.toBeDefined();
+  });
+});
+
+describe('SolidSyncBackend — High #3: the snapshot includes CONCURRENT appends (re-list before trie)', () => {
+  it('a message appended by ANOTHER client between the initial listing and the snapshot IS in the recomputed trie', async () => {
+    const pod = new FakePod();
+    // The concurrent message another client appends mid-request.
+    const concurrent = env(ts('2026-06-21T11:30:00.000Z', 9), [7, 7, 7]);
+    const concurrentUrl = `${LOG}${encodeURIComponent(concurrent.timestamp)}`;
+
+    // This request's own incoming message.
+    const ours = env(ts('2026-06-21T10:00:00.000Z', 0), [1]);
+
+    // Wrap the pod fetch and inject the concurrent client's append the MOMENT this
+    // request completes its OWN append (the PUT of `ours`). That instant is AFTER
+    // step-1's listing was taken (so the concurrent message was NOT in `stored`) and
+    // BEFORE any trie computation. Triggering on the append PUT — which occurs in
+    // BOTH the buggy and fixed code paths — makes this test fail against the OLD
+    // "build the trie from the stale step-1 listing" behavior and pass only once the
+    // backend re-lists before computing the trie (High #3).
+    const ourUrl = `${LOG}${encodeURIComponent(ours.timestamp)}`;
+    const racingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const out = await pod.fetch(input, init);
+      if (method === 'PUT' && url === ourUrl && out.ok) {
+        // Our append just landed → another client appends concurrently, NOW.
+        pod.seedRaw(concurrentUrl, encodeEnvelope(concurrent));
+      }
+      return out;
+    }) as typeof globalThis.fetch;
+
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: racingFetch });
+    const { trie } = await be.syncBatch([ours], ts('2026-06-21T09:00:00.000Z'));
+
+    // The persisted snapshot + returned trie must reflect BOTH our message AND the
+    // concurrent one — i.e. it equals merkle.build over both timestamps. If the trie
+    // had been computed from the stale step-1 listing + only our write, the
+    // concurrent message would be MISSING (the High #3 data-loss bug).
+    const expected = merkle.prune(merkle.build([ours.timestamp, concurrent.timestamp].sort()));
+    expect(trie.hash).toBe(expected.hash);
+    const persisted = JSON.parse(new TextDecoder().decode(pod.resources.get(SNAP)!.body));
+    expect(persisted.hash).toBe(expected.hash);
+
+    // Sanity: a trie that OMITTED the concurrent message would have a different hash.
+    const ourOnly = merkle.prune(merkle.build([ours.timestamp]));
+    expect(trie.hash).not.toBe(ourOnly.hash);
+  });
+});
+
+describe('SolidSyncBackend — Medium #4: containers are created (in order, each ACL-secured) on an empty pod', () => {
+  it('creates actual-sync/ → {fileId}/ → log/ (parent before child) BEFORE the first message/snapshot write', async () => {
+    const pod = new FakePod();
+    const be = backend(pod);
+    const m = env(ts('2026-06-21T10:00:00.000Z', 0), [1]);
+    await be.syncBatch([m], ts('2026-06-21T09:00:00.000Z'));
+
+    const HOME = `${BASE}actual-sync/`;
+    const FILEC = `${BASE}actual-sync/${FILE}/`;
+
+    // Each container exists.
+    expect(pod.resources.has(HOME)).toBe(true);
+    expect(pod.resources.has(FILEC)).toBe(true);
+    expect(pod.resources.has(LOG)).toBe(true);
+
+    // Containers were CREATED (PUT) in parent→child order, each followed by its ACL.
+    const order = pod.putLog;
+    const i = (u: string) => order.indexOf(u);
+    expect(i(HOME)).toBeGreaterThanOrEqual(0);
+    expect(i(FILEC)).toBeGreaterThanOrEqual(0);
+    expect(i(LOG)).toBeGreaterThanOrEqual(0);
+    // parent created before child.
+    expect(i(HOME)).toBeLessThan(i(FILEC));
+    expect(i(FILEC)).toBeLessThan(i(LOG));
+    // each container created before ITS .acl is written, and its .acl before children.
+    expect(i(HOME)).toBeLessThan(i(`${HOME}.acl`));
+    expect(i(FILEC)).toBeLessThan(i(`${FILEC}.acl`));
+    expect(i(LOG)).toBeLessThan(i(`${LOG}.acl`));
+    // the home .acl is in place before the file container body is created
+    // (so the child container inherits owner-only access during its create→acl window).
+    expect(i(`${HOME}.acl`)).toBeLessThan(i(FILEC));
+    expect(i(`${FILEC}.acl`)).toBeLessThan(i(LOG));
+    // every container + its ACL precede the first message body AND the snapshot.
+    const msgIdx = i(`${LOG}${encodeURIComponent(m.timestamp)}`);
+    const snapIdx = i(SNAP);
+    expect(i(`${LOG}.acl`)).toBeLessThan(msgIdx);
+    expect(i(`${LOG}.acl`)).toBeLessThan(snapIdx);
+  });
+
+  it('aborts (fail-closed) if a container cannot be created — no message body is written', async () => {
+    // Fail the file-container PUT — establishment must throw and write no content.
+    const FILEC = `${BASE}actual-sync/${FILE}/`;
+    const pod = new FakePod({ failPut: { [FILEC]: 500 } });
+    const be = backend(pod);
+    await expect(
+      be.syncBatch([env(ts('2026-06-21T10:00:00.000Z', 0), [1])], ts('2026-06-21T09:00:00.000Z')),
+    ).rejects.toThrow(/create container/);
+    expect(pod.resources.has(`${LOG}${encodeURIComponent(ts('2026-06-21T10:00:00.000Z', 0))}`)).toBe(false);
+    expect(pod.resources.has(SNAP)).toBe(false);
+  });
+});
+
 describe('SYNC_SPEC_VERSION', () => {
   it('is a stable, versioned IRI', () => {
     expect(SYNC_SPEC_VERSION).toMatch(/^https:\/\/w3id\.org\/jeswr\/.+\/1\.0\.0$/);
   });
 });
+
+/** Seed the three sync containers + valid owner-only ACLs (an already-provisioned pod). */
+function seedContainersAndAcls(pod: FakePod): void {
+  const HOME = `${BASE}actual-sync/`;
+  const FILEC = `${BASE}actual-sync/${FILE}/`;
+  for (const c of [HOME, FILEC, LOG]) {
+    pod.seed(c, '@prefix ldp: <http://www.w3.org/ns/ldp#> .\n<' + c + '> a ldp:Container .\n');
+    pod.seed(`${c}.acl`, ownerOnlyTurtle(c, WEBID), 'text/turtle');
+  }
+}
 
 // --- ACL fixture builders for the existing-ACL scenarios ---
 

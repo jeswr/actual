@@ -1,26 +1,53 @@
 // AUTHORED-BY Claude Opus 4.8 (Fable unavailable) — re-review/upgrade candidate
 //
 // A minimal in-memory Solid/LDP pod for unit tests — no network. Supports the
-// subset the backend uses: GET/PUT/DELETE of resources, container listing
-// (ldp:contains as Turtle), `If-None-Match: *` create-only semantics, ACL storage,
-// and configurable failure injection (to drive the fail-closed ACL tests).
+// subset the backend uses: GET/HEAD/PUT/POST/DELETE of resources, container
+// listing (ldp:contains as Turtle), `If-None-Match: *` create-only semantics, ACL
+// storage, container creation, and configurable failure injection (to drive the
+// fail-closed ACL + data-integrity tests).
+//
+// CRITICAL FIDELITY DETAIL (data-integrity round 2): a generic Solid/LDP server
+// does NOT persist arbitrary custom request headers (e.g. `x-actual-encrypted`) as
+// resource metadata. By DEFAULT this fake pod therefore DROPS custom `x-*` request
+// headers on write and does NOT echo them on read — so a test that relies on a
+// custom header surviving a round-trip will (correctly) fail unless the flag is
+// carried IN the resource body. Set `persistCustomHeaders: true` only to model a
+// (non-generic) server that does persist them.
 
 interface StoredResource {
   body: Uint8Array;
   contentType: string;
   headers: Record<string, string>;
+  isContainer?: boolean;
 }
 
 export interface FakePodOptions {
   /** URLs (or `.acl` URLs) whose PUT should return this status (e.g. {url: status}). */
   failPut?: Record<string, number>;
+  /** URLs whose GET should return this status (e.g. a 5xx on a message read or listing). */
+  failGet?: Record<string, number>;
+  /** URLs whose GET should throw a network error (fetch rejects). */
+  networkErrorGet?: Set<string>;
   /** If set, ALL `.acl` PUTs return this status (e.g. 403 to test fail-closed). */
   aclPutStatus?: number;
+  /**
+   * If true, custom `x-*` request headers are persisted + echoed back on read.
+   * DEFAULT false — a generic Solid/LDP server does NOT persist arbitrary headers,
+   * which is the whole point of High #1 (the flag must ride in the BODY).
+   */
+  persistCustomHeaders?: boolean;
+  /**
+   * A hook invoked on EVERY request (after it is logged), before it is served. Used
+   * to inject a concurrent mutation between two of the backend's own requests (the
+   * High #3 concurrent-append race). Receives the method + url; may be async.
+   */
+  onRequest?: (method: string, url: string) => void | Promise<void>;
 }
 
 export class FakePod {
   readonly resources = new Map<string, StoredResource>();
   readonly putLog: string[] = [];
+  readonly requestLog: { method: string; url: string }[] = [];
   private readonly opts: FakePodOptions;
 
   constructor(opts: FakePodOptions = {}) {
@@ -36,6 +63,11 @@ export class FakePod {
     });
   }
 
+  /** Directly insert a raw message resource (bypasses the backend) — for the concurrent-append race. */
+  seedRaw(url: string, body: Uint8Array, contentType = 'application/octet-stream'): void {
+    this.resources.set(url, { body, contentType, headers: {} });
+  }
+
   get fetch(): typeof globalThis.fetch {
     return ((input: RequestInfo | URL, init?: RequestInit) => this.handle(input, init)) as typeof globalThis.fetch;
   }
@@ -45,8 +77,12 @@ export class FakePod {
     const method = (init?.method ?? 'GET').toUpperCase();
     const headers = new Headers(init?.headers as HeadersInit);
 
-    if (method === 'GET') return this.get(url);
+    this.requestLog.push({ method, url });
+    if (this.opts.onRequest) await this.opts.onRequest(method, url);
+
+    if (method === 'GET' || method === 'HEAD') return this.get(url, method);
     if (method === 'PUT') return this.put(url, init, headers);
+    if (method === 'POST') return this.post(url, init, headers);
     if (method === 'DELETE') {
       this.resources.delete(url);
       return new Response(null, { status: 205 });
@@ -54,18 +90,30 @@ export class FakePod {
     return new Response('method not allowed', { status: 405 });
   }
 
-  private get(url: string): Response {
+  private get(url: string, method: string): Response {
+    if (this.opts.networkErrorGet?.has(url)) {
+      // Model a transport-level failure (DNS/connection reset) — fetch rejects.
+      throw new TypeError(`network error fetching ${url}`);
+    }
+    const failStatus = this.opts.failGet?.[url];
+    if (failStatus != null) {
+      return new Response('injected GET failure', { status: failStatus });
+    }
     // Container listing: a URL ending in `/`.
     if (url.endsWith('/')) {
+      if (!this.resources.has(url)) return new Response('not found', { status: 404 });
       const members = [...this.resources.keys()].filter(
         k => k.startsWith(url) && k !== url && !k.slice(url.length).includes('/') && !k.endsWith('.acl'),
       );
       const ttl = this.containerTurtle(url, members);
-      return new Response(ttl, { status: 200, headers: { 'content-type': 'text/turtle' } });
+      return new Response(method === 'HEAD' ? null : ttl, {
+        status: 200,
+        headers: { 'content-type': 'text/turtle' },
+      });
     }
     const r = this.resources.get(url);
     if (!r) return new Response('not found', { status: 404 });
-    return new Response(r.body, {
+    return new Response(method === 'HEAD' ? null : r.body, {
       status: 200,
       headers: { 'content-type': r.contentType, ...r.headers, etag: `"etag-${url}"` },
     });
@@ -89,23 +137,40 @@ export class FakePod {
       return new Response('precondition failed', { status: 412 });
     }
 
-    const bodyInit = init?.body;
-    let body: Uint8Array;
-    if (bodyInit instanceof Uint8Array) body = bodyInit;
-    else if (typeof bodyInit === 'string') body = new TextEncoder().encode(bodyInit);
-    else if (bodyInit == null) body = new Uint8Array(0);
-    else body = new TextEncoder().encode(String(bodyInit));
+    const body = toBytes(init?.body);
 
+    // A generic LDP server does NOT persist arbitrary custom request headers as
+    // resource metadata; only model that when explicitly asked to.
     const extra: Record<string, string> = {};
-    const enc = headers.get('x-actual-encrypted');
-    if (enc != null) extra['x-actual-encrypted'] = enc;
+    if (this.opts.persistCustomHeaders) {
+      headers.forEach((value, key) => {
+        if (key.toLowerCase().startsWith('x-')) extra[key] = value;
+      });
+    }
 
     this.resources.set(url, {
       body,
       contentType: headers.get('content-type') ?? 'application/octet-stream',
       headers: extra,
+      isContainer: url.endsWith('/'),
     });
     return new Response(null, { status: 201, headers: { etag: `"etag-${url}"` } });
+  }
+
+  private async post(url: string, init: RequestInit | undefined, headers: Headers): Promise<Response> {
+    // LDP container creation via POST + Slug + Link rel=type ldp:Container. The
+    // backend uses PUT-on-the-container-URL for creation, so POST is a convenience
+    // path retained for completeness; record it in the put log for ordering asserts.
+    this.putLog.push(url);
+    const slug = headers.get('slug') ?? `gen-${this.resources.size}`;
+    const child = url.endsWith('/') ? `${url}${slug}/` : `${url}/${slug}/`;
+    this.resources.set(child, {
+      body: toBytes(init?.body),
+      contentType: headers.get('content-type') ?? 'text/turtle',
+      headers: {},
+      isContainer: true,
+    });
+    return new Response(null, { status: 201, headers: { location: child } });
   }
 
   private containerTurtle(container: string, members: string[]): string {
@@ -116,4 +181,12 @@ export class FakePod {
     const contains = members.map(m => `    <${m}>`).join(',\n');
     return `${prefix}\n<${container}> a ldp:Container ;\n  ldp:contains\n${contains} .\n`;
   }
+}
+
+function toBytes(bodyInit: BodyInit | null | undefined): Uint8Array {
+  if (bodyInit instanceof Uint8Array) return bodyInit;
+  if (typeof bodyInit === 'string') return new TextEncoder().encode(bodyInit);
+  if (bodyInit == null) return new Uint8Array(0);
+  if (bodyInit instanceof ArrayBuffer) return new Uint8Array(bodyInit);
+  return new TextEncoder().encode(String(bodyInit));
 }
