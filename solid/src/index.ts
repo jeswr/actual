@@ -53,5 +53,12 @@ export {
   decodeSyncResponse,
   encodeEnvelope,
   decodeEnvelope,
+  decodeEnvelopeWithPresence,
 } from './lib/wire.js';
-export type { SyncRequest, SyncResponse, MessageEnvelope } from './lib/wire.js';
+export type {
+  SyncRequest,
+  SyncResponse,
+  MessageEnvelope,
+  DecodedEnvelope,
+  EnvelopeFieldPresence,
+} from './lib/wire.js';

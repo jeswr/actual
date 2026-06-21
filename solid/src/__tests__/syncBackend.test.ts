@@ -816,6 +816,71 @@ describe('SolidSyncBackend — round-3 residual: the snapshot write is CAS-guard
   });
 });
 
+// ===========================================================================
+// DATA-INTEGRITY round 5 — the valid-protobuf-TRUNCATION hole (roborev High).
+// ===========================================================================
+
+describe('SolidSyncBackend — round-5: a valid-protobuf TRUNCATION at a field boundary is rejected (fail-closed)', () => {
+  // The round-4 timestamp check accepts a body containing ONLY field 1 (timestamp):
+  // the permissive proto reader DEFAULTS the missing isEncrypted (false) + content
+  // (empty), so it decodes to {timestamp, isEncrypted:false, content:<empty>}, passes
+  // `decoded.timestamp === path`, and is accepted as an empty/plaintext message → the
+  // snapshot can be rewritten from corrupt data. Round-5 tracks FIELD PRESENCE and
+  // requires NON-EMPTY content, so a field-boundary truncation throws.
+
+  it('a timestamp-ONLY protobuf body (no content) ABORTS the sync and does NOT rewrite the snapshot', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const truncTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const truncUrl = `${LOG}${encodeURIComponent(truncTs)}`;
+    // A VALID protobuf carrying ONLY field 1 — isEncrypted=false + empty content are
+    // proto3 defaults, so encodeEnvelope emits NO field 2 / field 3 tags. This is the
+    // exact field-boundary truncation: it decodes (no throw) to a defaulted envelope
+    // whose timestamp matches the path, so the round-4 check alone would ACCEPT it.
+    pod.seedRaw(truncUrl, encodeEnvelope({ timestamp: truncTs, isEncrypted: false, content: new Uint8Array(0) }));
+    // No snapshot exists yet — if the sync (wrongly) completed it would CREATE one.
+    expect(pod.resources.has(SNAP)).toBe(false);
+
+    const be = backend(pod);
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/corrupt data/);
+    // Fail-closed: the snapshot was NOT written from the truncated read.
+    expect(pod.resources.has(SNAP)).toBe(false);
+  });
+
+  it('a body with timestamp + isEncrypted but EMPTY/absent content ABORTS (fail-closed)', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const truncTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const truncUrl = `${LOG}${encodeURIComponent(truncTs)}`;
+    // timestamp (field 1) + isEncrypted=true (field 2) present, content absent (proto3
+    // default — empty). A truncation that lost only the content field still decodes to
+    // a complete-looking envelope; non-empty-content validation must reject it.
+    pod.seedRaw(truncUrl, encodeEnvelope({ timestamp: truncTs, isEncrypted: true, content: new Uint8Array(0) }));
+    expect(pod.resources.has(SNAP)).toBe(false);
+
+    const be = backend(pod);
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/corrupt data/);
+    expect(pod.resources.has(SNAP)).toBe(false);
+  });
+
+  it('a COMPLETE valid envelope (timestamp + non-empty content) at the matching path reads correctly', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const goodTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const goodUrl = `${LOG}${encodeURIComponent(goodTs)}`;
+    const content = [4, 3, 2, 1];
+    // A canonical envelope: all required fields present, non-empty content.
+    pod.seedRaw(goodUrl, encodeEnvelope({ timestamp: goodTs, isEncrypted: false, content: new Uint8Array(content) }));
+
+    const be = backend(pod);
+    const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
+    expect(newMessages).toHaveLength(1);
+    expect(newMessages[0]!.timestamp).toBe(goodTs);
+    expect([...newMessages[0]!.content]).toEqual(content);
+    expect(newMessages[0]!.isEncrypted).toBe(false);
+  });
+});
+
 describe('SYNC_SPEC_VERSION', () => {
   it('is a stable, versioned IRI', () => {
     expect(SYNC_SPEC_VERSION).toMatch(/^https:\/\/w3id\.org\/jeswr\/.+\/1\.0\.0$/);

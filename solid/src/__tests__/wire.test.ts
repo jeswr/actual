@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   decodeEnvelope,
+  decodeEnvelopeWithPresence,
   decodeSyncRequest,
   decodeSyncResponse,
   encodeEnvelope,
@@ -123,5 +124,45 @@ describe('codec robustness', () => {
 
   it('throws on a truncated varint (corrupt input is not silently accepted)', () => {
     expect(() => decodeEnvelope(new Uint8Array([0x08, 0x80]))).toThrow();
+  });
+});
+
+describe('decodeEnvelopeWithPresence — field-presence tracking (closes the valid-protobuf truncation hole)', () => {
+  it('reports all three fields present for a complete envelope', () => {
+    const { envelope, present } = decodeEnvelopeWithPresence(
+      encodeEnvelope({ timestamp: TS, isEncrypted: true, content: new Uint8Array([1, 2, 3]) }),
+    );
+    expect(present).toEqual({ timestamp: true, isEncrypted: true, content: true });
+    expect(envelope.timestamp).toBe(TS);
+    expect([...envelope.content]).toEqual([1, 2, 3]);
+  });
+
+  it('reports content + isEncrypted ABSENT for a timestamp-only (field-boundary truncation) body', () => {
+    // proto3 omits isEncrypted=false + empty content, so this body carries ONLY field 1.
+    const { envelope, present } = decodeEnvelopeWithPresence(
+      encodeEnvelope({ timestamp: TS, isEncrypted: false, content: new Uint8Array(0) }),
+    );
+    // The values DEFAULT (this is the hole), but presence exposes the truncation.
+    expect(envelope.timestamp).toBe(TS);
+    expect(envelope.isEncrypted).toBe(false);
+    expect(envelope.content.length).toBe(0);
+    expect(present).toEqual({ timestamp: true, isEncrypted: false, content: false });
+  });
+
+  it('reports content ABSENT when only timestamp + isEncrypted are on the wire', () => {
+    const { present } = decodeEnvelopeWithPresence(
+      encodeEnvelope({ timestamp: TS, isEncrypted: true, content: new Uint8Array(0) }),
+    );
+    expect(present).toEqual({ timestamp: true, isEncrypted: true, content: false });
+  });
+
+  it('reports timestamp ABSENT for an empty body (all fields defaulted)', () => {
+    const { present } = decodeEnvelopeWithPresence(new Uint8Array(0));
+    expect(present).toEqual({ timestamp: false, isEncrypted: false, content: false });
+  });
+
+  it('decodeEnvelope returns the same defaulted values (value-only view unchanged)', () => {
+    const buf = encodeEnvelope({ timestamp: TS, isEncrypted: false, content: new Uint8Array(0) });
+    expect(decodeEnvelope(buf)).toEqual(decodeEnvelopeWithPresence(buf).envelope);
   });
 });

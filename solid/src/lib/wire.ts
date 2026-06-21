@@ -39,6 +39,28 @@ export interface MessageEnvelope {
   content: Uint8Array;
 }
 
+/**
+ * Which `MessageEnvelope` fields were ACTUALLY present on the wire — distinct from
+ * the proto3-defaulted values. A permissive proto reader silently fills missing
+ * fields with their proto3 defaults (`''`, `false`, empty bytes), which makes a
+ * VALID-PROTOBUF TRUNCATION (a body containing only field 1) indistinguishable from
+ * a complete message at the value level. Tracking presence lets a security-critical
+ * caller (the sync backend's `readMessage`) REJECT such a truncation fail-closed
+ * rather than trusting a defaulted field. `true` ⇒ the field's tag was seen on the
+ * wire; `false` ⇒ it was absent (and the corresponding value is the proto3 default).
+ */
+export interface EnvelopeFieldPresence {
+  timestamp: boolean;
+  isEncrypted: boolean;
+  content: boolean;
+}
+
+/** A decoded envelope plus which of its fields were genuinely present on the wire. */
+export interface DecodedEnvelope {
+  envelope: MessageEnvelope;
+  present: EnvelopeFieldPresence;
+}
+
 /** `SyncRequest` — the client's push: messages since `since`, for a `fileId`/`groupId`. */
 export interface SyncRequest {
   messages: MessageEnvelope[];
@@ -174,28 +196,66 @@ export function encodeEnvelope(env: MessageEnvelope): Uint8Array {
   ]);
 }
 
-export function decodeEnvelope(buf: Uint8Array): MessageEnvelope {
+/**
+ * Decode a `MessageEnvelope` AND record which fields were actually present on the
+ * wire. The proto reader is permissive (a missing field defaults rather than
+ * throwing), so the `present` flags are the ONLY reliable way to distinguish a
+ * complete message from a valid-protobuf TRUNCATION exactly at a field boundary —
+ * e.g. a body carrying only field 1 decodes to a defaulted-empty content/flag.
+ * Security-critical readers MUST consult `present` (see `syncBackend.readMessage`)
+ * rather than trusting the defaulted values.
+ *
+ * A field tag that appears MORE THAN ONCE keeps proto's last-wins value semantics
+ * but still records presence as `true` (it was on the wire). A field truncated
+ * MID-value still throws via the `Reader` (that is a different, already-rejected
+ * class of corruption).
+ */
+export function decodeEnvelopeWithPresence(buf: Uint8Array): DecodedEnvelope {
   const r = new Reader(buf);
-  const env: MessageEnvelope = { timestamp: '', isEncrypted: false, content: new Uint8Array(0) };
+  const envelope: MessageEnvelope = {
+    timestamp: '',
+    isEncrypted: false,
+    content: new Uint8Array(0),
+  };
+  const present: EnvelopeFieldPresence = {
+    timestamp: false,
+    isEncrypted: false,
+    content: false,
+  };
   while (!r.eof) {
     const t = r.readVarint();
     const fieldNo = t >> 3;
     const wireType = t & 0x7;
     switch (fieldNo) {
       case 1:
-        env.timestamp = r.readString();
+        envelope.timestamp = r.readString();
+        present.timestamp = true;
         break;
       case 2:
-        env.isEncrypted = r.readVarint() !== 0;
+        envelope.isEncrypted = r.readVarint() !== 0;
+        present.isEncrypted = true;
         break;
       case 3:
-        env.content = r.readBytes();
+        envelope.content = r.readBytes();
+        present.content = true;
         break;
       default:
         r.skip(wireType);
     }
   }
-  return env;
+  return { envelope, present };
+}
+
+/**
+ * Decode a `MessageEnvelope`, applying proto3 defaults to any absent field. This is
+ * the value-only view used by the wire codec / `SyncRequest`/`SyncResponse` decoders
+ * where proto3 default semantics are correct. To reject a valid-protobuf truncation
+ * fail-closed (a stored CRDT message must carry all three fields), use
+ * `decodeEnvelopeWithPresence` and check the `present` flags — `decodeEnvelope`
+ * alone CANNOT tell a truncation from a complete message.
+ */
+export function decodeEnvelope(buf: Uint8Array): MessageEnvelope {
+  return decodeEnvelopeWithPresence(buf).envelope;
 }
 
 // ---- SyncRequest { messages=1 repeated, fileId=2, groupId=3, keyId=5, since=6 } ----

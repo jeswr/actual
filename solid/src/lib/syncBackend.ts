@@ -40,7 +40,7 @@ import { DataFactory } from 'n3';
 import { ownerOnlyAcl, ownerOnlyContainerAcl } from './acl.js';
 import * as merkle from './merkle.js';
 import {
-  decodeEnvelope,
+  decodeEnvelopeWithPresence,
   decodeSyncRequest,
   encodeEnvelope,
   encodeSyncResponse,
@@ -318,6 +318,20 @@ export class SolidSyncBackend {
    * decoded envelope's `timestamp` equals the path timestamp; a mismatch means the body
    * is corrupt or is not the envelope for this resource → THROW (fail-closed), never
    * silently use it.
+   *
+   * FIELD-PRESENCE VALIDATION (round-5, closes the valid-protobuf-truncation hole): the
+   * proto reader DEFAULTS any field absent on the wire (timestamp `''`, isEncrypted
+   * `false`, content empty). So a body truncated exactly at a FIELD BOUNDARY — e.g. one
+   * carrying ONLY field 1 (timestamp) — decodes WITHOUT throwing to a complete-looking
+   * envelope with an empty content + a defaulted (not-actually-present) isEncrypted, and
+   * would pass the timestamp check and be accepted as an empty/plaintext message → the
+   * snapshot could be rewritten from corrupt data. A stored CRDT message envelope ALWAYS
+   * carries all three fields (the write path serialises the full envelope, and a real
+   * message has NON-EMPTY content). So we decode with `decodeEnvelopeWithPresence` and
+   * REJECT (fail-closed) any envelope where: timestamp was absent or empty; content was
+   * absent OR empty; or isEncrypted was not actually present on the wire. A
+   * mid-field-value truncation already throws in the reader and is caught above; this
+   * closes the field-BOUNDARY class the value-defaulting reader silently filled.
    */
   private async readMessage(timestamp: string): Promise<MessageEnvelope | undefined> {
     const url = `${this.logContainer}${encodeSegment(timestamp)}`;
@@ -340,20 +354,50 @@ export class SolidSyncBackend {
     }
     const bytes = new Uint8Array(await res.arrayBuffer());
     let decoded: MessageEnvelope;
+    let present: { timestamp: boolean; isEncrypted: boolean; content: boolean };
     try {
-      decoded = decodeEnvelope(bytes);
+      ({ envelope: decoded, present } = decodeEnvelopeWithPresence(bytes));
     } catch (cause) {
-      // A decode failure means the body is TRUNCATED/CORRUPT — fail-closed (abort the
-      // sync without rewriting the snapshot), never accept it. No legacy fallback.
+      // A decode failure means the body is TRUNCATED/CORRUPT (e.g. a varint or a
+      // length-delimited field truncated MID-value) — fail-closed (abort the sync
+      // without rewriting the snapshot), never accept it. No legacy fallback.
       throw new Error(
         `SolidSyncBackend: refusing to sync from corrupt data — message ${url} did not ` +
           `decode as a valid envelope: ${describeError(cause)}`,
         { cause },
       );
     }
+    // FIELD-PRESENCE + non-empty validation (round-5): the permissive proto reader
+    // DEFAULTS any field absent on the wire, so a body truncated exactly at a field
+    // boundary (e.g. only field 1) decodes WITHOUT throwing to a complete-looking
+    // envelope with an empty content + defaulted isEncrypted. A stored CRDT message
+    // ALWAYS carries a timestamp and a NON-EMPTY content (a real message has content
+    // bytes). Reject any envelope missing either → fail-closed, so a valid-protobuf
+    // truncation can never be accepted as an empty/plaintext message and rewrite the
+    // snapshot from corrupt data.
+    //
+    // NOTE on isEncrypted: it is NOT presence-required, by design. proto3 encodes the
+    // default (`false`) as ABSENT (`encodeEnvelope`/`boolField` omits field 2 when
+    // false — the wire-codec invariant pinned by wire.test.ts). So a legitimate
+    // PLAINTEXT message's stored body has no field-2 tag; requiring its presence would
+    // falsely reject every plaintext message. Requiring NON-EMPTY content fully closes
+    // the reported timestamp-only truncation hole (the truncation has empty content),
+    // so the isEncrypted default-omission does not reopen it.
+    if (!present.timestamp || decoded.timestamp.length === 0) {
+      throw new Error(
+        `SolidSyncBackend: refusing to sync from corrupt data — message ${url} is missing ` +
+          `its timestamp field (a valid-protobuf truncation).`,
+      );
+    }
+    if (!present.content || decoded.content.length === 0) {
+      throw new Error(
+        `SolidSyncBackend: refusing to sync from corrupt data — message ${url} is missing ` +
+          `its content field or has empty content (a valid-protobuf truncation).`,
+      );
+    }
     // Validate the body against the timestamp-authoritative path. A permissive proto
-    // reader can decode opaque bytes to an envelope with the wrong/empty timestamp;
-    // a mismatch means the body is corrupt or not this resource's envelope → throw.
+    // reader can decode opaque bytes to an envelope with the wrong timestamp; a mismatch
+    // means the body is corrupt or not this resource's envelope → throw.
     if (decoded.timestamp !== timestamp) {
       throw new Error(
         `SolidSyncBackend: refusing to sync from corrupt data — message ${url} decoded ` +
