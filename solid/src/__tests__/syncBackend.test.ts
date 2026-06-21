@@ -881,6 +881,81 @@ describe('SolidSyncBackend — round-5: a valid-protobuf TRUNCATION at a field b
   });
 });
 
+// ===========================================================================
+// DATA-INTEGRITY round 6 — WRITE/READ symmetry (the poison-message hole, roborev Medium).
+// ===========================================================================
+
+describe('SolidSyncBackend — round-6: appendMessage enforces the SAME non-empty invariant as readMessage (no poison messages)', () => {
+  // Round-5 made readMessage REJECT an empty/absent-content stored body as corrupt, but
+  // appendMessage still accepted ANY envelope and encodeEnvelope OMITS empty fields. So a
+  // caller could successfully WRITE an empty-content message; afterwards every read with a
+  // `since` before that timestamp fails PERMANENTLY as "corrupt data" — a poison message
+  // that bricks the sync. Round-6 enforces the non-empty invariant on the WRITE path too:
+  // anything appendMessage persists, readMessage will accept (write/read symmetry).
+
+  it('REJECTS an empty-content envelope on append — nothing is persisted (no poison message)', async () => {
+    const pod = new FakePod();
+    const be = backend(pod);
+    const poisonTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const poisonUrl = `${LOG}${encodeURIComponent(poisonTs)}`;
+    // An envelope with empty content — encodeEnvelope omits field 3, so the stored body
+    // would later be rejected as corrupt on read. The write path must refuse it first.
+    const poison = env(poisonTs, [], false);
+
+    await expect(be.syncBatch([poison], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(
+      /corrupt message/,
+    );
+    // FAIL-CLOSED: the resource was NEVER PUT (no body persisted, no PUT issued at all),
+    // so no poison message exists to brick a later read.
+    expect(pod.resources.has(poisonUrl)).toBe(false);
+    expect(pod.putLog).not.toContain(poisonUrl);
+    // And the snapshot was not written from a request that should have aborted.
+    expect(pod.resources.has(SNAP)).toBe(false);
+  });
+
+  it('REJECTS an empty-timestamp envelope on append — nothing is persisted', async () => {
+    const pod = new FakePod();
+    const be = backend(pod);
+    // An envelope with non-empty content but an EMPTY timestamp — a real CRDT message is
+    // keyed by its HLC timestamp, so this is corrupt; mirror the read side's timestamp
+    // check. (An empty timestamp encodes to the log-container URL itself, so we assert
+    // the throw fired BEFORE any message PUT rather than on a colliding URL.)
+    const noTs = env('', [1, 2, 3], false);
+    const putsBefore = pod.putLog.length;
+
+    await expect(be.syncBatch([noTs], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(
+      /corrupt message/,
+    );
+    // The empty-timestamp envelope was rejected before its PUT: the only writes that
+    // happened are container/ACL setup (which precede the append), and no snapshot was
+    // written (the request aborted), so the message never reached the pod.
+    expect(pod.putLog.length).toBeGreaterThan(putsBefore); // containers/ACLs were set up...
+    expect(pod.resources.has(SNAP)).toBe(false); // ...but the message-append phase aborted.
+  });
+
+  it('write/read SYMMETRY: a normal non-empty message persists and round-trips through readMessage', async () => {
+    const pod = new FakePod();
+    const be = backend(pod);
+    const goodTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const goodUrl = `${LOG}${encodeURIComponent(goodTs)}`;
+    const content = [9, 8, 7, 6];
+    const good = env(goodTs, content, true);
+
+    // The write succeeds + persists the canonical envelope.
+    await be.syncBatch([good], ts('2026-06-21T09:00:00.000Z'));
+    expect(pod.resources.has(goodUrl)).toBe(true);
+
+    // A fresh backend reads it back via the SAME path readMessage validates — symmetry
+    // holds: anything appendMessage persisted, readMessage accepts (no "corrupt data").
+    const reader = backend(pod);
+    const { newMessages } = await reader.syncBatch([], ts('2026-06-21T09:30:00.000Z'));
+    expect(newMessages).toHaveLength(1);
+    expect(newMessages[0]!.timestamp).toBe(goodTs);
+    expect([...newMessages[0]!.content]).toEqual(content);
+    expect(newMessages[0]!.isEncrypted).toBe(true);
+  });
+});
+
 describe('SYNC_SPEC_VERSION', () => {
   it('is a stable, versioned IRI', () => {
     expect(SYNC_SPEC_VERSION).toMatch(/^https:\/\/w3id\.org\/jeswr\/.+\/1\.0\.0$/);

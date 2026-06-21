@@ -423,8 +423,41 @@ export class SolidSyncBackend {
    * breaking Actual's decoder. Persisting the flag IN the body makes the round-trip
    * exact on any compliant server. The message `content` stays opaque (the proto
    * carries it as bytes; we never decode it).
+   *
+   * WRITE/READ SYMMETRY (round-6, closes the poison-message hole): `readMessage`
+   * REJECTS a stored message with an empty/absent timestamp or empty/absent content
+   * as corrupt (the field-presence + non-empty-content invariant). But `encodeEnvelope`
+   * OMITS empty byte/string fields (proto3 defaults), so an envelope with empty content
+   * serialises to a body that `readMessage` will later reject. If the write path
+   * accepted such an envelope, a caller could PUT an empty-content message that PERSISTS
+   * successfully, then PERMANENTLY breaks every later read with a `since` before that
+   * timestamp ("refusing to sync from corrupt data") — a POISON MESSAGE that bricks the
+   * sync. So we enforce the SAME invariant on the write path BEFORE the PUT: reject an
+   * envelope with an empty/absent timestamp or empty/absent content, so nothing
+   * `appendMessage` persists can ever fail `readMessage`. Empty content is not valid by
+   * protocol — a CRDT message always carries its mutation bytes — so rejecting on write
+   * is correct (the invariant lives on the write side, not as a relaxed read check).
    */
   private async appendMessage(env: MessageEnvelope): Promise<boolean> {
+    // WRITE/READ SYMMETRY (round-6): refuse to persist a message that `readMessage`
+    // would later reject as corrupt — an empty/absent timestamp or empty/absent
+    // content (a real CRDT message always carries a timestamp + non-empty mutation
+    // bytes). `encodeEnvelope` omits empty fields, so persisting one would brick every
+    // future read whose `since` predates it (a poison message). Mirror exactly the
+    // `readMessage` non-empty invariant, fail-closed, BEFORE the PUT.
+    if (env.timestamp.length === 0) {
+      throw new Error(
+        'SolidSyncBackend: refusing to persist a corrupt message — the envelope has an ' +
+          'empty/absent timestamp (a real CRDT message is keyed by its HLC timestamp).',
+      );
+    }
+    if (env.content.length === 0) {
+      throw new Error(
+        'SolidSyncBackend: refusing to persist a corrupt message — the envelope has ' +
+          'empty/absent content (a real CRDT message always carries its mutation bytes; ' +
+          'an empty-content body would be rejected as corrupt on read — a poison message).',
+      );
+    }
     const url = `${this.logContainer}${encodeSegment(env.timestamp)}`;
     const res = await this.fetchFn(url, {
       method: 'PUT',
