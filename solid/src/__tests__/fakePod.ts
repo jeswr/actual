@@ -19,6 +19,8 @@ interface StoredResource {
   contentType: string;
   headers: Record<string, string>;
   isContainer?: boolean;
+  /** A monotonic version, bumped on every write, so the ETag changes per update (CAS). */
+  version: number;
 }
 
 export interface FakePodOptions {
@@ -60,12 +62,28 @@ export class FakePod {
       body: new TextEncoder().encode(body),
       contentType,
       headers: {},
+      version: 1,
     });
   }
 
   /** Directly insert a raw message resource (bypasses the backend) — for the concurrent-append race. */
   seedRaw(url: string, body: Uint8Array, contentType = 'application/octet-stream'): void {
-    this.resources.set(url, { body, contentType, headers: {} });
+    this.resources.set(url, { body, contentType, headers: {}, version: 1 });
+  }
+
+  /**
+   * Directly insert a raw resource WITH response headers — used to seed a LEGACY
+   * (round-1 format) message: bare opaque `content` bytes + an `x-actual-encrypted`
+   * RESPONSE header (echoed on GET). The headers are echoed on read regardless of
+   * `persistCustomHeaders` (this models a server that DID persist the round-1 header).
+   */
+  seedRawWithHeaders(
+    url: string,
+    body: Uint8Array,
+    headers: Record<string, string>,
+    contentType = 'application/octet-stream',
+  ): void {
+    this.resources.set(url, { body, contentType, headers, version: 1 });
   }
 
   get fetch(): typeof globalThis.fetch {
@@ -115,8 +133,13 @@ export class FakePod {
     if (!r) return new Response('not found', { status: 404 });
     return new Response(method === 'HEAD' ? null : r.body, {
       status: 200,
-      headers: { 'content-type': r.contentType, ...r.headers, etag: `"etag-${url}"` },
+      headers: { 'content-type': r.contentType, ...r.headers, etag: this.etagFor(url, r) },
     });
+  }
+
+  /** A version-aware ETag so a write changes the ETag (drives realistic CAS). */
+  private etagFor(url: string, r: StoredResource): string {
+    return `"etag-${url}-v${r.version}"`;
   }
 
   private async put(url: string, init: RequestInit | undefined, headers: Headers): Promise<Response> {
@@ -132,9 +155,21 @@ export class FakePod {
       return new Response('injected failure', { status: failStatus });
     }
 
+    const existing = this.resources.get(url);
+
     // `If-None-Match: *` create-only — 412 if it already exists.
-    if (headers.get('if-none-match') === '*' && this.resources.has(url)) {
+    if (headers.get('if-none-match') === '*' && existing) {
       return new Response('precondition failed', { status: 412 });
+    }
+
+    // `If-Match: <etag>` optimistic-concurrency guard (the snapshot CAS). A mismatch
+    // (the resource changed since the client read its ETag) → 412; an If-Match on a
+    // missing resource → 412 (nothing to match).
+    const ifMatch = headers.get('if-match');
+    if (ifMatch != null && ifMatch !== '*') {
+      if (!existing || this.etagFor(url, existing) !== ifMatch) {
+        return new Response('precondition failed', { status: 412 });
+      }
     }
 
     const body = toBytes(init?.body);
@@ -148,13 +183,18 @@ export class FakePod {
       });
     }
 
+    const version = (existing?.version ?? 0) + 1;
     this.resources.set(url, {
       body,
       contentType: headers.get('content-type') ?? 'application/octet-stream',
       headers: extra,
       isContainer: url.endsWith('/'),
+      version,
     });
-    return new Response(null, { status: 201, headers: { etag: `"etag-${url}"` } });
+    return new Response(null, {
+      status: existing ? 200 : 201,
+      headers: { etag: this.etagFor(url, this.resources.get(url)!) },
+    });
   }
 
   private async post(url: string, init: RequestInit | undefined, headers: Headers): Promise<Response> {
@@ -169,6 +209,7 @@ export class FakePod {
       contentType: headers.get('content-type') ?? 'text/turtle',
       headers: {},
       isContainer: true,
+      version: 1,
     });
     return new Response(null, { status: 201, headers: { location: child } });
   }

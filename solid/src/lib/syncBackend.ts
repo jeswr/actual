@@ -200,9 +200,17 @@ export class SolidSyncBackend {
     //    (High #3). Computing the trie from step-1's stale listing + only this
     //    request's writes would omit those concurrent messages and persist a
     //    snapshot that matches a client's INCOMPLETE local state → missed messages.
-    const finalTimestamps = await this.listLogTimestamps();
-    const trie = merkle.prune(merkle.build([...new Set(finalTimestamps)].sort()));
-    await this.writeSnapshot(trie);
+    //
+    //    ROUND-3 residual — write the snapshot under OPTIMISTIC CONCURRENCY (CAS).
+    //    The re-list above only NARROWS the merkle race; it does not close it: two
+    //    concurrent syncs can each re-list, each compute a trie, and the slower PUT
+    //    (last-writer-wins) can CLOBBER the other's snapshot with a STALE trie. So we
+    //    capture the snapshot's ETag, PUT with `If-Match: <etag>` (or `If-None-Match:
+    //    *` for the first create), and on 412 (a concurrent snapshot update landed)
+    //    RE-READ the ETag + RE-LIST + RECOMPUTE the trie + retry, bounded, so the
+    //    persisted snapshot always reflects the latest log including the concurrent
+    //    update.
+    const trie = await this.writeSnapshotWithCas();
 
     return { trie, newMessages };
   }
@@ -289,10 +297,24 @@ export class SolidSyncBackend {
    * header. (The stored timestamp is authoritative — keyed by the resource path —
    * so we keep `timestamp` from the path, not the decoded body.)
    *
-   * High #2: a fetch/network error, a non-OK non-404 response, or a body-decode
-   * failure THROWS so the sync aborts without rewriting the snapshot from a
-   * partial/incorrect read. A genuine 404 returns undefined (the listing named a
-   * resource that no longer exists — a concurrent delete, not an incomplete read).
+   * High #2: a fetch/network error, or a non-OK non-404 response THROWS so the sync
+   * aborts without rewriting the snapshot from a partial/incorrect read. A genuine
+   * 404 returns undefined (the listing named a resource that no longer exists — a
+   * concurrent delete, not an incomplete read).
+   *
+   * LEGACY READ COMPATIBILITY (round-3 High): round-1 stored a message as the BARE
+   * opaque `content` bytes with the encrypted flag on the `x-actual-encrypted`
+   * RESPONSE header; round-2 changed the stored body to a serialized envelope. A
+   * resource written by the OLD format does NOT `decodeEnvelope` cleanly, so requiring
+   * the envelope would make `decodeEnvelope` throw → the sync ABORT FOREVER for such a
+   * pod. So: try `decodeEnvelope(bytes)`; on a decode FAILURE, fall back to the LEGACY
+   * format — treat the body as the bare `content` and read `isEncrypted` from the
+   * `x-actual-encrypted` response header. After a successful legacy read, best-effort
+   * MIGRATE the resource to the envelope format (a create-... wait, the resource
+   * already exists, so an UNCONDITIONAL re-PUT of the envelope) so subsequent reads use
+   * the canonical body; the migration is NON-FATAL (a failed rewrite still returns the
+   * value just read). (This fork was never deployed, so real legacy pods are unlikely,
+   * but the abort-forever behaviour must not exist.)
    */
   private async readMessage(timestamp: string): Promise<MessageEnvelope | undefined> {
     const url = `${this.logContainer}${encodeSegment(timestamp)}`;
@@ -317,16 +339,38 @@ export class SolidSyncBackend {
     let decoded: MessageEnvelope;
     try {
       decoded = decodeEnvelope(bytes);
-    } catch (cause) {
-      throw new Error(
-        `SolidSyncBackend: refusing to sync from an incomplete view — failed to ` +
-          `decode the message envelope at ${url}: ${describeError(cause)}`,
-        { cause },
-      );
+    } catch {
+      // LEGACY format (round-1): bare content body + `x-actual-encrypted` header.
+      const isEncrypted = (res.headers.get('x-actual-encrypted') ?? '').toLowerCase() === 'true';
+      const legacy: MessageEnvelope = { timestamp, isEncrypted, content: bytes };
+      // Best-effort migrate the resource to the envelope format (non-fatal).
+      await this.migrateLegacyMessage(url, legacy);
+      return legacy;
     }
     // The resource path is authoritative for the timestamp (it is the dedup key);
     // carry isEncrypted + content from the decoded envelope body.
     return { timestamp, isEncrypted: decoded.isEncrypted, content: decoded.content };
+  }
+
+  /**
+   * Best-effort migrate a legacy (bare-content) message resource to the canonical
+   * envelope body so subsequent reads decode cleanly. The resource ALREADY exists,
+   * so this is an UNCONDITIONAL overwrite-with-the-same-logical-message PUT (no
+   * `If-None-Match`) of the envelope — content + flag are unchanged, only the
+   * encoding. NON-FATAL: a failed migration (network/permission) is swallowed; the
+   * value read from the legacy body is still returned, so a read-only/legacy pod
+   * keeps syncing. We never throw from here (a migration failure must not abort sync).
+   */
+  private async migrateLegacyMessage(url: string, env: MessageEnvelope): Promise<void> {
+    try {
+      await this.fetchFn(url, {
+        method: 'PUT',
+        headers: { 'content-type': OCTET },
+        body: encodeEnvelope(env).slice(),
+      });
+    } catch {
+      // Migration is best-effort — swallow so a legacy read still succeeds.
+    }
   }
 
   /**
@@ -373,20 +417,101 @@ export class SolidSyncBackend {
     );
   }
 
-  /** Persist the merkle trie as the snapshot resource (owner-only). */
-  private async writeSnapshot(trie: merkle.TrieNode): Promise<void> {
-    const res = await this.fetchFn(this.snapshotUrl, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(trie),
-    });
+  /** How many times a CAS snapshot write re-reads + recomputes on a concurrent update. */
+  private static readonly SNAPSHOT_CAS_RETRIES = 3;
+
+  /**
+   * Persist the merkle trie as the snapshot resource (owner-only) under OPTIMISTIC
+   * CONCURRENCY (round-3 residual). Reads the current snapshot's ETag, recomputes the
+   * trie from a fresh log listing, and PUTs with `If-Match: <etag>` (or
+   * `If-None-Match: *` when the snapshot does not yet exist). On a 412 (a concurrent
+   * sync updated the snapshot between our read and our write) it RE-READS the ETag,
+   * RE-LISTS the log, RECOMPUTES the trie, and retries, up to a bounded number of
+   * times before failing — so the persisted snapshot always reflects the latest log,
+   * never a stale clobber. Returns the trie actually persisted.
+   *
+   * The trie is recomputed from a fresh listing on EVERY attempt (not just the first)
+   * so a retry incorporates any messages the concurrent writer added — this is what
+   * closes the merkle race the step-1/step-3 re-list only narrowed.
+   */
+  private async writeSnapshotWithCas(): Promise<merkle.TrieNode> {
+    let lastStatus = 0;
+    let lastText = '';
+    for (let attempt = 0; attempt <= SolidSyncBackend.SNAPSHOT_CAS_RETRIES; attempt += 1) {
+      // Capture the current snapshot ETag (undefined ⇒ snapshot absent ⇒ first create).
+      const etag = await this.readSnapshotEtag();
+      // Recompute the trie from a FRESH log listing on every attempt (a retry must
+      // see the concurrent writer's appends). A listing failure THROWS (High #2 —
+      // never write a snapshot from an incomplete view).
+      const finalTimestamps = await this.listLogTimestamps();
+      const trie = merkle.prune(merkle.build([...new Set(finalTimestamps)].sort()));
+
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      // CAS guard: match the version we read, or create-only if it was absent.
+      headers[etag === undefined ? 'if-none-match' : 'if-match'] = etag ?? '*';
+
+      const res = await this.fetchFn(this.snapshotUrl, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(trie),
+      });
+      if (res.ok) {
+        await this.putAcl(this.snapshotUrl);
+        return trie;
+      }
+      // 412 ⇒ a concurrent snapshot update (our read was stale). Re-read + recompute
+      // + retry. Any other non-2xx is a genuine failure → throw immediately.
+      if (res.status !== 412) {
+        throw new Error(
+          `SolidSyncBackend: failed to write snapshot ${this.snapshotUrl} ` +
+            `(${res.status} ${res.statusText}).`,
+        );
+      }
+      lastStatus = res.status;
+      lastText = res.statusText;
+    }
+    throw new Error(
+      `SolidSyncBackend: failed to write snapshot ${this.snapshotUrl} after ` +
+        `${SolidSyncBackend.SNAPSHOT_CAS_RETRIES} concurrent-update retries ` +
+        `(last: ${lastStatus} ${lastText}).`,
+    );
+  }
+
+  /**
+   * Read the snapshot resource's ETag for the CAS guard. Returns the ETag string on a
+   * 200, or `undefined` when the snapshot does NOT yet exist (404) — the first-create
+   * case (an `If-None-Match: *` write). A transport error, a non-OK non-404 response,
+   * or a 200 with NO ETag header THROWS: we must never fall back to an unconditional
+   * (clobbering) PUT, which would defeat the CAS guard (fail-closed on an
+   * un-versionable snapshot).
+   */
+  private async readSnapshotEtag(): Promise<string | undefined> {
+    let res: Response;
+    try {
+      res = await this.fetchFn(this.snapshotUrl, { method: 'HEAD' });
+    } catch (cause) {
+      throw new Error(
+        `SolidSyncBackend: refusing to write the snapshot without a CAS guard — ` +
+          `failed to read the snapshot ETag at ${this.snapshotUrl}: ${describeError(cause)}`,
+        { cause },
+      );
+    }
+    if (res.status === 404) return undefined;
     if (!res.ok) {
       throw new Error(
-        `SolidSyncBackend: failed to write snapshot ${this.snapshotUrl} ` +
+        `SolidSyncBackend: refusing to write the snapshot without a CAS guard — ` +
+          `failed to read the snapshot ETag at ${this.snapshotUrl} ` +
           `(${res.status} ${res.statusText}).`,
       );
     }
-    await this.putAcl(this.snapshotUrl);
+    const etag = res.headers.get('etag');
+    if (!etag) {
+      throw new Error(
+        `SolidSyncBackend: refusing to write the snapshot without a CAS guard — ` +
+          `the existing snapshot at ${this.snapshotUrl} returned no ETag.`,
+      );
+    }
+    return etag;
   }
 
   // --------------------------------------------------------------------------
@@ -423,11 +548,20 @@ export class SolidSyncBackend {
   }
 
   /**
-   * Create an LDP container (idempotent) — Medium #4. If it already exists (a GET
-   * succeeds) it is left untouched; otherwise it is created with a PUT carrying the
-   * `Link: rel=type ldp:BasicContainer` typing header. A non-2xx, non-"already
-   * exists" outcome FAILS CLOSED (throws) — we never write private content into a
-   * container we could not create.
+   * Create an LDP container (idempotent + CREATE-ONLY) — Medium #4 + round-3 Medium.
+   * If it already exists (a GET succeeds) it is left untouched; otherwise it is
+   * created with a CREATE-ONLY PUT (`If-None-Match: *`) carrying the
+   * `Link: rel=type ldp:BasicContainer` typing header.
+   *
+   * ROUND-3 Medium — CREATE-ONLY (no GET-then-PUT race): two concurrent first-syncs
+   * both see a 404 on the probe; without `If-None-Match` both then PUT, the second
+   * OVERWRITING/conflicting with the first's freshly-created container. So the create
+   * PUT is `If-None-Match: *`, and an "already exists" response (412 Precondition
+   * Failed / 409 Conflict — another client won the race) is treated as SUCCESS only
+   * AFTER re-probing that the container genuinely exists now (a GET 200). FAIL-CLOSED
+   * on any genuine error (a 412/409 whose re-probe does NOT confirm existence, or any
+   * other non-2xx, throws) — we never write private content into a container we could
+   * not confirm exists.
    */
   private async createContainer(containerUrl: string): Promise<void> {
     // Already present? Leave it (idempotent — and avoids clobbering members).
@@ -452,15 +586,38 @@ export class SolidSyncBackend {
       method: 'PUT',
       headers: {
         'content-type': TURTLE,
+        // CREATE-ONLY: lose the race rather than clobber a concurrent first-sync's
+        // container. 412/409 below means another client created it first.
+        'if-none-match': '*',
         link: '<http://www.w3.org/ns/ldp#BasicContainer>; rel="type"',
       },
       body: '',
     });
     if (res.ok) return;
+    if (res.status === 412 || res.status === 409) {
+      // Another client created the container concurrently. Treat as success ONLY
+      // after re-probing that it genuinely exists now (fail-closed otherwise).
+      if (await this.containerExists(containerUrl)) return;
+      throw new Error(
+        `SolidSyncBackend: refusing to store financial sync data — create of ` +
+          `container ${containerUrl} reported already-exists (${res.status} ` +
+          `${res.statusText}) but a re-probe did not confirm it exists.`,
+      );
+    }
     throw new Error(
       `SolidSyncBackend: refusing to store financial sync data — could not create ` +
         `container ${containerUrl} (${res.status} ${res.statusText}).`,
     );
+  }
+
+  /** Re-probe whether a container exists (a GET 200). Any non-200/error → false (fail-closed). */
+  private async containerExists(containerUrl: string): Promise<boolean> {
+    try {
+      const res = await this.fetchFn(containerUrl, { method: 'GET', headers: { accept: TURTLE } });
+      return res.ok;
+    } catch {
+      return false;
+    }
   }
 
   private async establishContainerAcl(containerUrl: string): Promise<void> {

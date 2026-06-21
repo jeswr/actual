@@ -544,6 +544,309 @@ describe('SolidSyncBackend — Medium #4: containers are created (in order, each
   });
 });
 
+// ===========================================================================
+// DATA-INTEGRITY round 3 — the roborev High + Medium + the round-2 residual.
+// ===========================================================================
+
+describe('SolidSyncBackend — round-3 High: legacy (bare-content) message bodies read correctly (no abort)', () => {
+  // The round-1 format stored a message as the BARE opaque `content` bytes with the
+  // encrypted flag on the `x-actual-encrypted` RESPONSE header. Round-2 made readMessage
+  // REQUIRE an envelope body, so such a resource decodeEnvelope-FAILS → sync aborts
+  // forever. The legacy read path must fall back to the bare body + header.
+
+  // A high-entropy opaque blob that genuinely FAILS decodeEnvelope (models encrypted
+  // content) — see the wire codec: such bytes hit "varint overflows"/"truncated".
+  const LEGACY_CONTENT = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9a, 0x4c];
+
+  it('reads a legacy message (bare content + x-actual-encrypted: true header) without aborting', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const legacyTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const legacyUrl = `${LOG}${encodeURIComponent(legacyTs)}`;
+    // Seed the OLD format: bare content body + the encrypted flag on the response header.
+    pod.seedRawWithHeaders(legacyUrl, new Uint8Array(LEGACY_CONTENT), {
+      'x-actual-encrypted': 'true',
+    });
+
+    // A second client syncing from before reads the legacy message back, flag + content intact.
+    const be = backend(pod);
+    const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
+    expect(newMessages).toHaveLength(1);
+    expect(newMessages[0]!.timestamp).toBe(legacyTs);
+    expect(newMessages[0]!.isEncrypted).toBe(true);
+    expect([...newMessages[0]!.content]).toEqual(LEGACY_CONTENT);
+  });
+
+  it('reads a legacy message with NO x-actual-encrypted header as isEncrypted=false', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const legacyTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const legacyUrl = `${LOG}${encodeURIComponent(legacyTs)}`;
+    pod.seedRawWithHeaders(legacyUrl, new Uint8Array(LEGACY_CONTENT), {}); // no flag header.
+
+    const be = backend(pod);
+    const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
+    expect(newMessages).toHaveLength(1);
+    expect(newMessages[0]!.isEncrypted).toBe(false);
+    expect([...newMessages[0]!.content]).toEqual(LEGACY_CONTENT);
+  });
+
+  it('MIGRATES a legacy message to the envelope format after a successful legacy read (best-effort PUT)', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const legacyTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const legacyUrl = `${LOG}${encodeURIComponent(legacyTs)}`;
+    pod.seedRawWithHeaders(legacyUrl, new Uint8Array(LEGACY_CONTENT), {
+      'x-actual-encrypted': 'true',
+    });
+
+    const be = backend(pod);
+    await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
+
+    // The resource was rewritten as the canonical envelope body — it now decodes
+    // cleanly with the SAME content + flag (the migration preserved them exactly).
+    const migrated = decodeEnvelope(pod.resources.get(legacyUrl)!.body);
+    expect(migrated.isEncrypted).toBe(true);
+    expect([...migrated.content]).toEqual(LEGACY_CONTENT);
+
+    // And a subsequent read takes the (canonical) envelope path with the same result.
+    const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
+    expect(newMessages[0]!.isEncrypted).toBe(true);
+    expect([...newMessages[0]!.content]).toEqual(LEGACY_CONTENT);
+  });
+
+  it('a FAILED migration is non-fatal — the legacy value is still returned (read-only/legacy pod keeps syncing)', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    const legacyTs = ts('2026-06-21T10:00:00.000Z', 0);
+    const legacyUrl = `${LOG}${encodeURIComponent(legacyTs)}`;
+    pod.seedRawWithHeaders(legacyUrl, new Uint8Array(LEGACY_CONTENT), {
+      'x-actual-encrypted': 'true',
+    });
+
+    // Fail the migration PUT (the rewrite) but let the GET succeed — the read must
+    // still return the legacy value (migration is best-effort, never fatal).
+    const failingFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT' && url === legacyUrl) {
+        return Promise.resolve(new Response('migration forbidden', { status: 403 }));
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: failingFetch });
+    const { newMessages } = await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
+    expect(newMessages).toHaveLength(1);
+    expect(newMessages[0]!.isEncrypted).toBe(true);
+    expect([...newMessages[0]!.content]).toEqual(LEGACY_CONTENT);
+  });
+});
+
+describe('SolidSyncBackend — round-3 Medium: container creation is CREATE-ONLY (If-None-Match) + race-idempotent', () => {
+  it('sends If-None-Match: * on the container-create PUT (lose the race, never clobber)', async () => {
+    const pod = new FakePod();
+    const HOME = `${BASE}actual-sync/`;
+    // Capture the headers of the container-create PUT.
+    let createHadIfNoneMatch: string | null = 'MISSING';
+    const observingFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT' && url === HOME) {
+        createHadIfNoneMatch = new Headers(init?.headers as HeadersInit).get('if-none-match');
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: observingFetch });
+    await be.syncBatch([], ts('2026-06-21T09:00:00.000Z'));
+    expect(createHadIfNoneMatch).toBe('*');
+  });
+
+  it('a concurrent create (the create PUT loses the race with 412) is treated as success after a re-probe', async () => {
+    const pod = new FakePod();
+    const HOME = `${BASE}actual-sync/`;
+    // Model the race: the existence PROBE (1st GET) sees 404, but by the time WE PUT,
+    // another client created it → our If-None-Match:* PUT returns 412; the re-probe
+    // (a later GET) then sees it exists (200). The container must NOT be treated fatal.
+    let homeGets = 0;
+    const racingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === HOME && method === 'GET') {
+        homeGets += 1;
+        if (homeGets === 1) {
+          // The first probe: still absent (we lose the race AFTER this).
+          return new Response('not found', { status: 404 });
+        }
+        // Any later GET (the re-probe): the concurrent client created it.
+        return new Response('@prefix ldp: <http://www.w3.org/ns/ldp#> .\n<' + HOME + '> a ldp:Container .\n', {
+          status: 200,
+          headers: { 'content-type': 'text/turtle' },
+        });
+      }
+      if (url === HOME && method === 'PUT') {
+        // Our create-only PUT lost the race — the concurrent client got there first.
+        return new Response('precondition failed', { status: 412 });
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: racingFetch });
+    // Must NOT throw — the 412 is the append-only race won by another client, and the
+    // re-probe confirms the container exists, so creation succeeds.
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).resolves.toBeDefined();
+  });
+
+  it('a 409 Conflict on create is also treated as already-exists (after a confirming re-probe)', async () => {
+    const pod = new FakePod();
+    const HOME = `${BASE}actual-sync/`;
+    let homeGets = 0;
+    const racingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === HOME && method === 'GET') {
+        homeGets += 1;
+        if (homeGets === 1) return new Response('not found', { status: 404 });
+        return new Response('@prefix ldp: <http://www.w3.org/ns/ldp#> .\n<' + HOME + '> a ldp:Container .\n', {
+          status: 200,
+          headers: { 'content-type': 'text/turtle' },
+        });
+      }
+      if (url === HOME && method === 'PUT') return new Response('conflict', { status: 409 });
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: racingFetch });
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).resolves.toBeDefined();
+  });
+
+  it('FAILS CLOSED on a 412 whose re-probe does NOT confirm the container exists', async () => {
+    const pod = new FakePod();
+    const HOME = `${BASE}actual-sync/`;
+    // A 412 on create BUT the re-probe still says 404 (a genuine inconsistency) → throw.
+    const failingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === HOME && method === 'GET') return new Response('not found', { status: 404 });
+      if (url === HOME && method === 'PUT') return new Response('precondition failed', { status: 412 });
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: failingFetch });
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/re-probe did not confirm/);
+  });
+});
+
+describe('SolidSyncBackend — round-3 residual: the snapshot write is CAS-guarded (re-read + recompute + retry)', () => {
+  it('writes the first snapshot create-only (If-None-Match: *) and an update with If-Match: <etag>', async () => {
+    const pod = new FakePod();
+    const be = backend(pod);
+    const headersByAttempt: { method: string; ifNoneMatch: string | null; ifMatch: string | null }[] = [];
+    const observingFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT' && url === SNAP) {
+        const h = new Headers(init?.headers as HeadersInit);
+        headersByAttempt.push({ method, ifNoneMatch: h.get('if-none-match'), ifMatch: h.get('if-match') });
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const beObs = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: observingFetch });
+
+    // First sync → first snapshot create.
+    await beObs.syncBatch([env(ts('2026-06-21T10:00:00.000Z', 0), [1])], ts('2026-06-21T09:00:00.000Z'));
+    // Second sync → snapshot UPDATE (the snapshot now exists).
+    await beObs.syncBatch([env(ts('2026-06-21T11:00:00.000Z', 0), [2])], ts('2026-06-21T09:00:00.000Z'));
+    void be;
+
+    expect(headersByAttempt[0]).toEqual({ method: 'PUT', ifNoneMatch: '*', ifMatch: null });
+    expect(headersByAttempt[1]!.ifMatch).toMatch(/^"etag-/); // an If-Match against the read ETag.
+    expect(headersByAttempt[1]!.ifNoneMatch).toBeNull();
+  });
+
+  it('a concurrent snapshot update (first PUT 412) triggers a re-read + re-list + recompute + retry that succeeds', async () => {
+    const pod = new FakePod();
+    // Seed an existing snapshot (so the path is the If-Match update path, not first-create).
+    seedContainersAndAcls(pod);
+    pod.seed(SNAP, '{"hash":1}', 'application/json');
+
+    // The concurrent message another client appends — it must end up in the FINAL,
+    // retried snapshot (the recompute on retry incorporates it).
+    const concurrent = env(ts('2026-06-21T12:00:00.000Z', 9), [7, 7, 7]);
+    const concurrentUrl = `${LOG}${encodeURIComponent(concurrent.timestamp)}`;
+    const ours = env(ts('2026-06-21T10:00:00.000Z', 0), [1]);
+
+    // Fail ONLY the FIRST snapshot PUT with a 412 (a concurrent writer updated the
+    // snapshot between our HEAD and our PUT) AND, at that same instant, inject the
+    // concurrent client's append. The retry must re-read the (new) ETag, RE-LIST the
+    // log (now including `concurrent`), recompute, and succeed.
+    let snapPuts = 0;
+    const racingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT' && url === SNAP) {
+        snapPuts += 1;
+        if (snapPuts === 1) {
+          // A concurrent writer just updated the snapshot AND appended a message.
+          pod.seedRaw(concurrentUrl, encodeEnvelope(concurrent));
+          // Bump the snapshot so our captured ETag is now stale (model the concurrent update).
+          pod.seed(SNAP, '{"hash":2}', 'application/json');
+          return new Response('precondition failed', { status: 412 });
+        }
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: racingFetch });
+    const { trie } = await be.syncBatch([ours], ts('2026-06-21T09:00:00.000Z'));
+
+    // We retried at least once.
+    expect(snapPuts).toBeGreaterThanOrEqual(2);
+    // The FINAL snapshot reflects BOTH our message AND the concurrently-appended one —
+    // i.e. the recompute on retry RE-LISTED and incorporated the concurrent message.
+    const expected = merkle.prune(merkle.build([ours.timestamp, concurrent.timestamp].sort()));
+    expect(trie.hash).toBe(expected.hash);
+    const persisted = JSON.parse(new TextDecoder().decode(pod.resources.get(SNAP)!.body));
+    expect(persisted.hash).toBe(expected.hash);
+    // Sanity: a trie that OMITTED the concurrent message would differ.
+    const ourOnly = merkle.prune(merkle.build([ours.timestamp]));
+    expect(trie.hash).not.toBe(ourOnly.hash);
+  });
+
+  it('FAILS after the bounded retries are exhausted (persistent 412)', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    pod.seed(SNAP, '{"hash":1}', 'application/json');
+    // Every snapshot PUT returns 412 (a relentless concurrent writer) → after the
+    // bounded retries, the sync fails loudly rather than silently giving up.
+    const alwaysConflict = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT' && url === SNAP) return new Response('precondition failed', { status: 412 });
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: alwaysConflict });
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/concurrent-update retries/);
+  });
+
+  it('a non-412 snapshot PUT failure throws immediately (no CAS retry on a genuine error)', async () => {
+    const pod = new FakePod();
+    seedContainersAndAcls(pod);
+    pod.seed(SNAP, '{"hash":1}', 'application/json');
+    let snapPuts = 0;
+    const failingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT' && url === SNAP) {
+        snapPuts += 1;
+        return new Response('boom', { status: 500 });
+      }
+      return pod.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const be = new SolidSyncBackend({ base: BASE, fileId: FILE, webId: WEBID, fetch: failingFetch });
+    await expect(be.syncBatch([], ts('2026-06-21T09:00:00.000Z'))).rejects.toThrow(/failed to write snapshot/);
+    expect(snapPuts).toBe(1); // exactly one attempt — no retry on a non-412.
+  });
+});
+
 describe('SYNC_SPEC_VERSION', () => {
   it('is a stable, versioned IRI', () => {
     expect(SYNC_SPEC_VERSION).toMatch(/^https:\/\/w3id\.org\/jeswr\/.+\/1\.0\.0$/);
