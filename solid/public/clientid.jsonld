@@ -1,0 +1,45 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/solid/oidc-context.jsonld",
+    {
+      "fedapp": "https://w3id.org/jeswr/fed#",
+      "sector": {
+        "@id": "fedapp:sector",
+        "@type": "@id"
+      },
+      "produces": {
+        "@id": "fedapp:produces",
+        "@type": "@id"
+      },
+      "access": "fedapp:access",
+      "App": "fedapp:App"
+    }
+  ],
+  "client_id": "http://localhost:5006/clientid.jsonld",
+  "client_name": "Actual Budget (pod-synced)",
+  "client_uri": "http://localhost:5006/",
+  "logo_uri": "http://localhost:5006/logo.png",
+  "redirect_uris": [
+    "http://localhost:5006/callback.html"
+  ],
+  "scope": "openid webid offline_access",
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none",
+  "@type": "App",
+  "sector": "https://w3id.org/jeswr/sectors/finance#sector",
+  "access": [
+    "Read",
+    "Write"
+  ],
+  "produces": [
+    "https://w3id.org/jeswr/sectors/finance#Budget",
+    "https://w3id.org/jeswr/sectors/finance#Transaction",
+    "https://w3id.org/jeswr/sectors/finance#FinancialAccount"
+  ]
+}

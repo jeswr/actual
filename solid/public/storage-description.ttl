@@ -1,0 +1,11 @@
+@prefix fedreg: <https://w3id.org/jeswr/fedreg#>.
+@prefix fedapp: <https://w3id.org/jeswr/fed#>.
+@prefix dcat: <http://www.w3.org/ns/dcat#>.
+@prefix dct: <http://purl.org/dc/terms/>.
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#>.
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>.
+
+<https://w3id.org/jeswr/PLACEHOLDER-pod-root/finance/storage-description#it> a fedreg:StorageDescription;
+    fedreg:storage <https://w3id.org/jeswr/PLACEHOLDER-pod-root/>;
+    fedreg:acceptsSpec <https://w3id.org/jeswr/sectors/finance/sync/actual-crdt-append-log/1.0.0>;
+    fedreg:supportsSector <https://w3id.org/jeswr/sectors/finance#sector>.

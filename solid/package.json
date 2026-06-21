@@ -1,0 +1,28 @@
+{
+  "name": "actual-solid",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A Solid pod-sync backend for Actual Budget — a SolidSyncBackend that reads/writes Actual's CRDT message batches to an append-only LDP container + snapshot resource (the pod replaces the sync-server target, the local absurd-sql DB stays untouched), a read-only finance# RDF projection for cross-app visibility, and federation registration.",
+  "license": "MIT",
+  "author": "Jesse Wright",
+  "scripts": {
+    "gen-federation": "node scripts/gen-federation.mjs",
+    "build": "npm run gen-federation && tsc -b",
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@jeswr/fetch-rdf": "^0.1.0",
+    "@jeswr/federation-registry": "github:jeswr/federation-registry#main",
+    "@jeswr/solid-session-restore": "github:jeswr/solid-session-restore#main",
+    "murmurhash": "^2.0.1",
+    "n3": "^2.0.3"
+  },
+  "devDependencies": {
+    "@types/n3": "^1.26.1",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.8"
+  }
+}
