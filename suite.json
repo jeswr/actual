@@ -1,0 +1,10 @@
+{
+  "$schema": "https://solid.example/suite-tracking/suite.schema.json",
+  "id": "actual",
+  "kind": "app",
+  "name": "Actual Budget (Solid)",
+  "repo": "https://github.com/jeswr/actual",
+  "category": "finance",
+  "maturity": "alpha",
+  "visibility": "public"
+}
